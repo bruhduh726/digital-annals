@@ -1,0 +1,93 @@
+package cz.inknotes.canvas
+
+import kotlin.math.max
+
+/**
+ * Pan/zoom state mapping document coordinates to view pixels:
+ * `view = doc * scale + translation`. Pure Kotlin so it can be unit-tested.
+ *
+ * The page is [pageWidth] document units wide and extends downward without limit.
+ */
+class Viewport(val pageWidth: Float) {
+    var scale = 1f
+        private set
+    var tx = 0f
+        private set
+    var ty = 0f
+        private set
+
+    private var viewWidth = 0f
+    private var viewHeight = 0f
+
+    /** Scale at which the page width exactly fills the view width. */
+    val fitScale: Float get() = if (viewWidth > 0f) viewWidth / pageWidth else 1f
+    val minScale: Float get() = fitScale * MIN_ZOOM
+    val maxScale: Float get() = fitScale * MAX_ZOOM
+
+    fun toViewX(docX: Float) = docX * scale + tx
+    fun toViewY(docY: Float) = docY * scale + ty
+    fun toDocX(viewX: Float) = (viewX - tx) / scale
+    fun toDocY(viewY: Float) = (viewY - ty) / scale
+
+    /**
+     * Updates the view size. On first layout the page width is fitted with the top of the page
+     * at the top of the view. Later the document point at the top of the view stays in place
+     * and the page is re-fitted (e.g. on rotation).
+     */
+    fun setViewSize(width: Float, height: Float) {
+        val first = viewWidth == 0f
+        val topDocY = if (first) 0f else toDocY(0f)
+        viewWidth = width
+        viewHeight = height
+        scale = fitScale
+        tx = 0f
+        ty = -topDocY * scale
+        clamp()
+    }
+
+    fun panBy(dx: Float, dy: Float) {
+        tx += dx
+        ty += dy
+        clamp()
+    }
+
+    /** Zooms by [factor] keeping the view point ([focusX], [focusY]) fixed. */
+    fun zoomBy(factor: Float, focusX: Float, focusY: Float) {
+        val newScale = (scale * factor).coerceIn(minScale, maxScale)
+        val k = newScale / scale
+        tx = focusX - (focusX - tx) * k
+        ty = focusY - (focusY - ty) * k
+        scale = newScale
+        clamp()
+    }
+
+    /** Fits the page width to the view, keeping the document row under [anchorViewY] in place. */
+    fun fitWidth(anchorViewY: Float) {
+        val docY = toDocY(anchorViewY)
+        scale = fitScale
+        tx = 0f
+        ty = anchorViewY - docY * scale
+        clamp()
+    }
+
+    /** Copies the transform into a 9-value affine matrix (android.graphics.Matrix order). */
+    fun docToViewValues(out: FloatArray) {
+        out[0] = scale; out[1] = 0f; out[2] = tx
+        out[3] = 0f; out[4] = scale; out[5] = ty
+        out[6] = 0f; out[7] = 0f; out[8] = 1f
+    }
+
+    private fun clamp() {
+        if (viewWidth <= 0f) return
+        val contentWidth = pageWidth * scale
+        tx = if (contentWidth <= viewWidth) tx.coerceIn(0f, viewWidth - contentWidth)
+        else tx.coerceIn(viewWidth - contentWidth, 0f)
+        // The top edge of the page may not move below the middle of the view.
+        ty = ty.coerceAtMost(max(0f, viewHeight * 0.5f))
+    }
+
+    companion object {
+        const val MIN_ZOOM = 0.25f
+        const val MAX_ZOOM = 10f
+    }
+}

@@ -1,0 +1,65 @@
+# InkNotes
+
+Android handwriting app for a Markdown vault, built for a Lenovo Tab P11 Plus (Android 12) with
+the Lenovo Precision Pen 2. Sketches are SVG files embedded in Markdown notes; everything is
+ordinary files in one vault folder, synced two-way with Nextcloud by the app itself.
+
+## Status
+
+| Milestone | State |
+|---|---|
+| M1 Inking (Jetpack Ink, palm rejection, eraser, undo) | done |
+| M2 Canvas (pan/zoom, lock, fit width, grid, straight lines + angle), lasso select/move/copy/restyle | done |
+| M3 Vault + SVG sketches (atomic writes, conflict copies, gallery) | done |
+| S1 Built-in Nextcloud sync (WebDAV, Login Flow v2) | done |
+| M4 Markdown notes (browser, editor, preview, insert sketch at cursor) | in testing |
+| P0 PDF spike → M5 PDF annotation → M6 handwritten PDF notebooks → M7 polish | planned |
+
+## Using it
+
+- **Pen**: lower side button = eraser, upper side button = lasso select. Hold the pen still at the
+  end of a stroke to snap it to a straight line.
+- **Fingers**: pan, pinch zoom, double-tap to fit the page width; the padlock disables them.
+- **Sync**: Settings → Nextcloud sync. Choose the server folder that mirrors the vault and which
+  vault folders to sync. Syncs after each save and when the app opens; nothing is ever overwritten
+  (both versions are kept as `name (conflict …).ext`).
+
+## Building on a new Windows computer
+
+```powershell
+git clone https://github.com/bruhduh726/inknotes.git
+cd inknotes
+powershell -ExecutionPolicy Bypass -File tools\setup-windows.ps1
+.\gradlew installDebug
+```
+
+The setup script installs JDK 21 and the Android SDK into your user folders (no admin rights),
+verifies the downloads' checksums, shows you the Android SDK license to accept, and writes
+`local.properties`. On the tablet: Settings → About → tap *Build number* 7× to enable developer
+options, then turn on *USB debugging* and accept the computer's key when you connect it.
+
+The debug signing key is committed (`app/signing/`), so a build from any computer installs over
+the existing app and keeps its settings and Nextcloud login.
+
+Unit tests: `.\gradlew testDebugUnitTest`
+
+### Versions
+
+JDK 21 (Temurin), Android Gradle Plugin 8.13.2, Gradle 8.14.3 (wrapper), Kotlin 2.2.21,
+compileSdk/targetSdk 36, minSdk 31, `androidx.ink` 1.0.0, Compose BOM 2025.12.01, OkHttp 4.12,
+commonmark-java 0.30.
+
+## Layout
+
+```
+app/src/main/java/cz/inknotes/
+  canvas/    InkCanvasView (input routing, pan/zoom, eraser, lasso, straight lines), viewport, grid
+  model/     pure Kotlin: InkStroke, EditHistory (undo), Lasso, LineAngle
+  svg/       SVG writer/reader (outline paths + JSON stroke data in <metadata>)
+  markdown/  relative paths, embed insertion, headings, line endings, renderer (commonmark)
+  vault/     VaultFs (atomic writes), DocumentStore (conflict copies), file names
+  sync/      SyncEngine (two-way, pure Kotlin), WebDAV client, Nextcloud login, SyncManager
+  ui/        Compose screens
+```
+
+Everything outside `canvas/` and `ui/` is plain Kotlin with JVM unit tests.

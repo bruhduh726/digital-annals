@@ -1,0 +1,301 @@
+package cz.inknotes.ui
+
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Notes
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import cz.inknotes.markdown.NoteFile
+import cz.inknotes.sync.SyncEngine
+import cz.inknotes.sync.SyncManager
+import cz.inknotes.sync.SyncPrefs
+import cz.inknotes.vault.FileNames
+import cz.inknotes.vault.VaultEntry
+import cz.inknotes.vault.VaultFs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** Vault folders and Markdown notes: browse, search by name, recent notes, create/rename/delete. */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun NotesBrowser(
+    fs: VaultFs,
+    prefs: AppPrefs,
+    dir: String,
+    onDirChange: (String) -> Unit,
+    onOpenNote: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val syncStatus by SyncManager.status.collectAsState()
+    var entries by remember { mutableStateOf<List<VaultEntry>?>(null) }
+    var allNotes by remember { mutableStateOf<List<VaultEntry>?>(null) }
+    var reload by remember { mutableIntStateOf(0) }
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var menuFor by remember { mutableStateOf<VaultEntry?>(null) }
+    var renaming by remember { mutableStateOf<VaultEntry?>(null) }
+    var deleting by remember { mutableStateOf<VaultEntry?>(null) }
+    var creating by remember { mutableStateOf<Boolean?>(null) } // true = note, false = folder
+
+    LifecycleResumeEffect(Unit) {
+        reload++
+        onPauseOrDispose { }
+    }
+    LaunchedEffect(syncStatus.finishedAt) { if (syncStatus.finishedAt != 0L) reload++ }
+    LaunchedEffect(dir, reload) {
+        entries = withContext(Dispatchers.IO) {
+            runCatching { fs.list(dir) }.getOrElse { emptyList() }
+                .filter { !SyncEngine.isIgnored(it.path) && (it.isDirectory || it.name.endsWith(".md", ignoreCase = true)) }
+                .sortedWith(compareBy<VaultEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
+        }
+    }
+    LaunchedEffect(searching, reload) {
+        if (searching) allNotes = withContext(Dispatchers.IO) { listNotes(fs) }
+    }
+    BackHandler(enabled = searching || dir.isNotEmpty()) {
+        if (searching) { searching = false; query = "" } else onDirChange(dir.substringBeforeLast('/', ""))
+    }
+
+    fun syncChanged(vararg paths: String) {
+        if (SyncPrefs(context).autoAfterSave) SyncManager.syncFiles(context, paths.toList())
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    if (dir.isNotEmpty() && !searching) {
+                        IconButton(onClick = { onDirChange(dir.substringBeforeLast('/', "")) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Parent folder") }
+                    }
+                },
+                title = {
+                    if (searching) {
+                        OutlinedTextField(
+                            query, { query = it }, singleLine = true, placeholder = { Text("Search note names") },
+                            modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
+                        )
+                    } else {
+                        Column {
+                            Text(if (dir.isEmpty()) "Notes" else dir.substringAfterLast('/'))
+                            Text(
+                                if (dir.isEmpty()) fs.rootDescription.substringAfterLast('/') else dir,
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    if (searching) {
+                        IconButton(onClick = { searching = false; query = "" }) { Icon(Icons.Default.Close, "Close search") }
+                    } else {
+                        IconButton(onClick = { searching = true }) { Icon(Icons.Default.Search, "Search") }
+                        IconButton(onClick = { creating = false }) { Icon(Icons.Default.CreateNewFolder, "New folder") }
+                        IconButton(onClick = { reload++ }) { Icon(Icons.Default.Refresh, "Refresh") }
+                    }
+                },
+            )
+        },
+        floatingActionButton = {
+            if (!searching) ExtendedFloatingActionButton(onClick = { creating = true }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("New note") })
+        },
+    ) { padding ->
+        LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+            if (searching) {
+                val q = query.trim()
+                val hits = allNotes.orEmpty().filter { q.isNotEmpty() && it.name.contains(q, ignoreCase = true) }.take(200)
+                items(hits, key = { "s:" + it.path }) { e ->
+                    EntryRow(Icons.AutoMirrored.Filled.Notes, e.name.removeSuffix(".md"), e.path.substringBeforeLast('/', "").ifEmpty { "vault" } + " · " + relativeTime(e.stamp.mtime), FileNames.isConflictCopy(e.name), onClick = { onOpenNote(e.path) })
+                }
+                if (q.isNotEmpty() && allNotes != null && hits.isEmpty()) item { Hint("No notes named like \"$q\"") }
+                return@LazyColumn
+            }
+            if (dir.isEmpty()) {
+                val recent = prefs.recentNotes.take(5)
+                if (recent.isNotEmpty()) {
+                    item { SectionLabel("Recent") }
+                    items(recent, key = { "r:$it" }) { p ->
+                        EntryRow(Icons.Default.History, p.substringAfterLast('/').removeSuffix(".md"), p.substringBeforeLast('/', "").ifEmpty { "vault" }, false, onClick = { onOpenNote(p) })
+                    }
+                    item { HorizontalDivider(Modifier.padding(vertical = 4.dp)) }
+                }
+            }
+            val list = entries.orEmpty()
+            items(list, key = { it.path }) { e ->
+                Box {
+                    EntryRow(
+                        icon = if (e.isDirectory) Icons.Default.Folder else Icons.AutoMirrored.Filled.Notes,
+                        title = if (e.isDirectory) e.name else e.name.removeSuffix(".md"),
+                        subtitle = if (e.isDirectory) null else relativeTime(e.stamp.mtime),
+                        conflict = FileNames.isConflictCopy(e.name),
+                        onClick = { if (e.isDirectory) onDirChange(e.path) else onOpenNote(e.path) },
+                        onLongClick = { menuFor = e },
+                    )
+                    DropdownMenu(expanded = menuFor == e, onDismissRequest = { menuFor = null }) {
+                        DropdownMenuItem(text = { Text("Rename…") }, onClick = { menuFor = null; renaming = e })
+                        DropdownMenuItem(text = { Text("Delete…") }, onClick = { menuFor = null; deleting = e })
+                    }
+                }
+            }
+            if (entries != null && list.isEmpty()) item { Hint("No notes or folders here yet") }
+        }
+    }
+
+    creating?.let { isNote ->
+        NewNameDialog(
+            title = if (isNote) "New note" else "New folder",
+            extension = if (isNote) ".md" else "",
+            onDismiss = { creating = null },
+        ) { name ->
+            val path = if (dir.isEmpty()) name else "$dir/$name"
+            val result = runCatching { if (isNote) NoteFile.create(fs, path) else fs.mkdirs(path) }
+            creating = null
+            result.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
+                .onSuccess {
+                    if (isNote) { syncChanged(path); onOpenNote(path) } else onDirChange(path)
+                }
+        }
+    }
+    renaming?.let { e ->
+        RenameDialog(
+            e.name, if (e.isDirectory) "" else ".md",
+            if (e.isDirectory) "Notes inside move with it; links to them from other notes keep the old path." else "Links from other notes keep pointing to the old name.",
+            onDismiss = { renaming = null },
+        ) { newName ->
+            val target = siblingPath(e.path, newName)
+            runCatching { fs.rename(e.path, target) }
+                .onFailure { Toast.makeText(context, "Rename failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                .onSuccess {
+                    if (e.isDirectory) {
+                        if (SyncPrefs(context).autoAfterSave) SyncManager.syncAll(context, manual = false)
+                    } else {
+                        prefs.replaceRecentNote(e.path, target)
+                        syncChanged(e.path, target)
+                    }
+                }
+            renaming = null
+            reload++
+        }
+    }
+    deleting?.let { e ->
+        ConfirmDeleteDialog(
+            e.name,
+            if (e.isDirectory) "Only empty folders can be deleted." else "The note is deleted here and, after syncing, on the server.",
+            onDismiss = { deleting = null },
+        ) {
+            runCatching { fs.delete(e.path) }
+                .onFailure { Toast.makeText(context, if (e.isDirectory) "The folder is not empty" else "Delete failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                .onSuccess {
+                    if (!e.isDirectory) {
+                        prefs.replaceRecentNote(e.path, null)
+                        syncChanged(e.path)
+                    }
+                }
+            deleting = null
+            reload++
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EntryRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String?,
+    conflict: Boolean,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+) {
+    Row(
+        Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick).padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            subtitle?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1) }
+        }
+        if (conflict) ConflictBadge()
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(text, Modifier.padding(start = 20.dp, top = 12.dp, bottom = 4.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+}
+
+@Composable
+private fun Hint(text: String) {
+    Text(text, Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun NewNameDialog(title: String, extension: String, onDismiss: () -> Unit, onCreate: (String) -> Unit) {
+    var base by remember { mutableStateOf("") }
+    val problem = if (base.isBlank()) null else FileNames.windowsProblem(base.trim())
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            OutlinedTextField(
+                value = base, onValueChange = { base = it }, singleLine = true,
+                suffix = if (extension.isNotEmpty()) ({ Text(extension) }) else null,
+                isError = problem != null, supportingText = { problem?.let { Text(it) } },
+            )
+        },
+        confirmButton = {
+            TextButton(enabled = base.isNotBlank() && problem == null, onClick = { onCreate(base.trim() + extension) }) { Text("Create") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}

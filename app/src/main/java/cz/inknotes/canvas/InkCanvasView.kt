@@ -1,0 +1,827 @@
+package cz.inknotes.canvas
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.os.SystemClock
+import android.util.Log
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.widget.FrameLayout
+import androidx.input.motionprediction.MotionEventPredictor
+import androidx.ink.authoring.InProgressStrokeId
+import androidx.ink.authoring.InProgressStrokesFinishedListener
+import androidx.ink.authoring.InProgressStrokesView
+import androidx.ink.brush.Brush
+import androidx.ink.brush.StockBrushes
+import androidx.ink.geometry.Box
+import androidx.ink.geometry.ImmutableBox
+import androidx.ink.geometry.ImmutableParallelogram
+import androidx.ink.geometry.ImmutableSegment
+import androidx.ink.geometry.ImmutableVec
+import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
+import androidx.ink.strokes.Stroke
+import androidx.ink.strokes.StrokeInput
+import cz.inknotes.model.EditHistory
+import cz.inknotes.model.Lasso
+import cz.inknotes.model.LineAngle
+import java.util.Collections
+import java.util.IdentityHashMap
+import kotlin.math.hypot
+
+/**
+ * Drawing surface, bottom to top:
+ *  1. committed layer: page background and committed strokes (redrawn only when they change)
+ *  2. overlay layer: line preview, lasso, selection box and dragged strokes, eraser cursor
+ *     (cheap to redraw on every pen move)
+ *  3. Jetpack Ink's front-buffered [InProgressStrokesView]
+ *
+ * Pen input, decided per gesture (see [Mode]):
+ *  - lower side button ([ERASE_BUTTON]) or the eraser end: whole-stroke eraser
+ *  - upper side button ([LASSO_BUTTON]): lasso select
+ *  - otherwise the selected [Tool]; a pen-down inside an existing selection moves it
+ *  - holding the pen still at the end of an ink stroke snaps it to a straight line
+ * The Lenovo pen often reports a held button only after ACTION_DOWN, so a button that appears
+ * within [LATE_BUTTON_MS] switches the gesture retroactively.
+ *
+ * Finger input pans/zooms/double-tap-fits unless [locked], a pen gesture is active, or the pen
+ * hovers nearby (palm rejection). ACTION_CANCEL and FLAG_CANCELED discard the pen gesture.
+ *
+ * Strokes are stored in document units ([Viewport]); view pixels never reach the model.
+ */
+@SuppressLint("ViewConstructor")
+class InkCanvasView(context: Context) : FrameLayout(context) {
+
+    enum class Tool { PEN, LINE, ERASER, SELECT }
+
+    private enum class Mode { NONE, INK, LINE, ERASE, LASSO, MOVE }
+
+    var tool = Tool.PEN
+        set(value) {
+            field = value
+            if (value == Tool.ERASER) clearSelection()
+            overlay.invalidate()
+        }
+    var penColor: Int = Color.BLACK
+
+    /** Pen width in document units. */
+    var penSize: Float = 2.5f
+    var usePrediction = true
+    var holdToStraighten = true
+    var locked = false
+    var pageBackground = PageBackground()
+        set(value) {
+            if (field != value) {
+                field = value
+                committed.invalidate()
+            }
+        }
+
+    /** Eraser radius in view pixels (constant on screen regardless of zoom). */
+    var eraserRadiusPx = 14f
+
+    /** (canUndo, canRedo) */
+    var onHistoryChanged: ((Boolean, Boolean) -> Unit)? = null
+
+    /** Number of selected strokes (0 = no selection). */
+    var onSelectionChanged: ((Int) -> Unit)? = null
+
+    val history = EditHistory<Stroke>()
+    val viewport = Viewport(SKETCH_PAGE_WIDTH)
+    val unitsPerMm = SKETCH_PAGE_WIDTH / SKETCH_PAGE_WIDTH_MM
+
+    private val renderer = CanvasStrokeRenderer.create()
+    private val brushFamily = StockBrushes.pressurePen()
+    private val docToView = Matrix()
+    private val viewToDoc = Matrix()
+    private val scratchMatrix = Matrix()
+    private val matrixValues = FloatArray(9)
+    private val backgroundRenderer = PageBackgroundRenderer()
+
+    private val committed = CommittedLayer(context)
+    private val overlay = OverlayLayer(context)
+    private val inProgress = InProgressStrokesView(context)
+    private val predictor = MotionEventPredictor.newInstance(this)
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+
+    // Active pen gesture
+    private var mode = Mode.NONE
+    private var activePointerId = INVALID
+    private var gestureStartTime = 0L
+    private var startViewX = 0f
+    private var startViewY = 0f
+    private var lastPenX = 0f
+    private var lastPenY = 0f
+    private var pathLengthPx = 0f
+    private var pressureSum = 0f
+    private var pressureCount = 0
+
+    // INK
+    private var activeStrokeId: InProgressStrokeId? = null
+    private var activeBrush: Brush? = null
+    private var holdAnchorX = 0f
+    private var holdAnchorY = 0f
+    private val holdRunnable = Runnable { onPenHeldStill() }
+
+    // LINE (document coordinates)
+    private var lineStartX = 0f
+    private var lineStartY = 0f
+    private var linePreview: Stroke? = null
+    private var lineAngle = LineAngle.Result(0f, 0f, 0f, false)
+
+    // ERASE
+    private val erasedInGesture = identitySet()
+    private var lastEraseX = 0f
+    private var lastEraseY = 0f
+
+    // LASSO / selection
+    private val lasso = Lasso()
+    private val selection = identitySet()
+    private var dragging = false
+    private var dragDx = 0f
+    private var dragDy = 0f
+
+    // Pen hover tracking for palm rejection
+    private var penHovering = false
+    private var lastPenHoverMs = 0L
+    private var cursorX = Float.NaN
+    private var cursorY = Float.NaN
+
+    // Fingers that started while the pen was near or active; ignored until lifted.
+    private val ignoredFingers = HashSet<Int>()
+    private val fingers = FingerNavigator(touchSlop, object : FingerNavigator.Listener {
+        override fun onPan(dx: Float, dy: Float) {
+            viewport.panBy(dx, dy)
+            onViewportChanged()
+        }
+
+        override fun onZoom(factor: Float, focusX: Float, focusY: Float) {
+            viewport.zoomBy(factor, focusX, focusY)
+            onViewportChanged()
+        }
+
+        override fun onDoubleTap(x: Float, y: Float) {
+            viewport.fitWidth(y)
+            onViewportChanged()
+        }
+    })
+
+    private val boundsCache = IdentityHashMap<Stroke, Box>()
+    private var lastButtonState = 0
+
+    init {
+        addView(committed, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(inProgress, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        inProgress.eagerInit()
+        inProgress.addFinishedStrokesListener(object : InProgressStrokesFinishedListener {
+            override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
+                history.add(strokes.values)
+                inProgress.removeFinishedStrokes(strokes.keys)
+            }
+        })
+        history.listener = {
+            val live = identitySet().apply { addAll(history.items) }
+            boundsCache.keys.retainAll(live)
+            if (selection.retainAll(live)) onSelectionChanged?.invoke(selection.size)
+            invalidateLayers()
+            onHistoryChanged?.invoke(history.canUndo, history.canRedo)
+        }
+    }
+
+    // ---------------------------------------------------------------- commands
+
+    fun undo() {
+        if (mode != Mode.NONE) return
+        clearSelection()
+        history.undo()
+    }
+
+    fun redo() {
+        if (mode != Mode.NONE) return
+        clearSelection()
+        history.redo()
+    }
+
+    fun clearAll() {
+        if (mode != Mode.NONE) return
+        clearSelection()
+        history.clear()
+    }
+
+    /** Replaces all strokes (e.g. after opening a file); clears undo history. */
+    fun loadStrokes(strokes: List<Stroke>) {
+        clearSelection()
+        history.reset(strokes)
+    }
+
+    /** Snapshot of the committed strokes in z-order. */
+    fun strokesSnapshot(): List<Stroke> = history.items.toList()
+
+    /** True while a pen gesture is in progress (its stroke is not committed yet). */
+    val isDrawing: Boolean get() = mode != Mode.NONE
+
+    fun fitWidth() {
+        viewport.fitWidth(height / 2f)
+        onViewportChanged()
+    }
+
+    val hasSelection: Boolean get() = selection.isNotEmpty()
+
+    fun clearSelection() {
+        if (selection.isEmpty()) return
+        selection.clear()
+        overlay.invalidate()
+        onSelectionChanged?.invoke(0)
+    }
+
+    fun deleteSelection() {
+        if (mode != Mode.NONE || selection.isEmpty()) return
+        history.remove(selection.toList())
+    }
+
+    /** Adds an offset copy of the selection on top and selects the copy, ready to be dragged. */
+    fun copySelection() {
+        if (mode != Mode.NONE || selection.isEmpty()) return
+        val offset = COPY_OFFSET_PX / viewport.scale
+        // Copy in z-order so overlapping strokes keep their relative stacking.
+        val copies = history.items.filter { it in selection }.map { StrokeOps.translate(it, offset, offset) }
+        history.add(copies)
+        selection.clear()
+        selection.addAll(copies)
+        onSelectionChanged?.invoke(selection.size)
+        overlay.invalidate()
+    }
+
+    fun recolorSelection(argb: Int) = transformSelection { StrokeOps.recolor(it, argb) }
+
+    fun resizeSelection(size: Float) = transformSelection { StrokeOps.resize(it, size) }
+
+    private fun transformSelection(transform: (Stroke) -> Stroke) {
+        if (mode != Mode.NONE) return
+        replaceSelection(transform)
+    }
+
+    /** Replaces every selected stroke by its transformed copy in one undoable step. */
+    private fun replaceSelection(transform: (Stroke) -> Stroke) {
+        if (selection.isEmpty()) return
+        val replacements = IdentityHashMap<Stroke, Stroke>()
+        for (s in selection) {
+            val t = transform(s)
+            if (t !== s) replacements[s] = t
+        }
+        if (replacements.isEmpty()) return
+        history.replace(replacements)
+        selection.addAll(replacements.values)
+        onSelectionChanged?.invoke(selection.size)
+        overlay.invalidate()
+    }
+
+    /** True if the pen is hovering or left hover range very recently. */
+    fun isPenNearby(): Boolean =
+        penHovering || SystemClock.uptimeMillis() - lastPenHoverMs < PEN_NEARBY_GRACE_MS
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        viewport.setViewSize(w.toFloat(), h.toFloat())
+        onViewportChanged()
+    }
+
+    private fun onViewportChanged() {
+        viewport.docToViewValues(matrixValues)
+        docToView.setValues(matrixValues)
+        docToView.invert(viewToDoc)
+        invalidateLayers()
+    }
+
+    private fun invalidateLayers() {
+        committed.invalidate()
+        overlay.invalidate()
+    }
+
+    // ---------------------------------------------------------------- input routing
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        logButtons("touch", event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val index = event.actionIndex
+                val id = event.getPointerId(index)
+                if (isPen(event, index)) {
+                    if (activePointerId == INVALID) {
+                        fingers.abort()
+                        beginGesture(event, index)
+                    }
+                } else if (locked || activePointerId != INVALID || isPenNearby()) {
+                    ignoredFingers.add(id)
+                } else {
+                    fingers.pointerDown(id, event.getX(index), event.getY(index), event.eventTime)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (activePointerId != INVALID) continueGesture(event)
+                if (fingers.isActive) fingers.move(event)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val id = event.getPointerId(event.actionIndex)
+                when {
+                    id == activePointerId ->
+                        if (event.flags and MotionEvent.FLAG_CANCELED != 0) cancelGesture() else endGesture(event)
+                    fingers.tracks(id) -> fingers.pointerUp(id, event.eventTime)
+                    else -> ignoredFingers.remove(id)
+                }
+                if (event.actionMasked == MotionEvent.ACTION_UP) ignoredFingers.clear()
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                cancelGesture()
+                fingers.abort()
+                ignoredFingers.clear()
+            }
+        }
+        return true
+    }
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        logButtons("hover", event)
+        if (isPen(event, 0)) {
+            lastPenHoverMs = SystemClock.uptimeMillis()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                    penHovering = true
+                    cursorX = event.x; cursorY = event.y
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    penHovering = false
+                    cursorX = Float.NaN
+                }
+            }
+            if (showsEraserCursor(event)) overlay.invalidate()
+        }
+        return true
+    }
+
+    /** Diagnostics for the pen's side buttons; read with `adb logcat -s InkNotes`. */
+    private fun logButtons(source: String, event: MotionEvent) {
+        if (event.buttonState != lastButtonState) {
+            Log.i(TAG, "$source ${MotionEvent.actionToString(event.action)} buttons=${event.buttonState} (was $lastButtonState) tool=${event.getToolType(0)}")
+            lastButtonState = event.buttonState
+        }
+    }
+
+    private fun showsEraserCursor(event: MotionEvent) =
+        tool == Tool.ERASER || event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER ||
+            event.buttonState and ERASE_BUTTON != 0 || mode == Mode.ERASE
+
+    private fun isPen(event: MotionEvent, index: Int): Boolean {
+        val t = event.getToolType(index)
+        return t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    /** Mode forced by the pen hardware (eraser end or a side button), or null. */
+    private fun buttonMode(event: MotionEvent, index: Int): Mode? = when {
+        event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER -> Mode.ERASE
+        event.buttonState and ERASE_BUTTON != 0 -> Mode.ERASE
+        event.buttonState and LASSO_BUTTON != 0 -> Mode.LASSO
+        else -> null
+    }
+
+    private fun beginGesture(event: MotionEvent, index: Int) {
+        requestUnbufferedDispatch(event)
+        activePointerId = event.getPointerId(index)
+        gestureStartTime = event.eventTime
+        startViewX = event.getX(index); startViewY = event.getY(index)
+        lastPenX = startViewX; lastPenY = startViewY
+        pathLengthPx = 0f
+        pressureSum = 0f; pressureCount = 0
+        recordPressure(event.getPressure(index))
+
+        val newMode = buttonMode(event, index) ?: when {
+            tool == Tool.ERASER -> Mode.ERASE
+            selection.isNotEmpty() && selectionHit(startViewX, startViewY) -> Mode.MOVE
+            tool == Tool.SELECT -> Mode.LASSO
+            tool == Tool.LINE -> Mode.LINE
+            else -> Mode.INK
+        }
+        startMode(newMode, event)
+    }
+
+    private fun startMode(newMode: Mode, event: MotionEvent?) {
+        if (newMode != Mode.MOVE) clearSelection()
+        mode = newMode
+        when (newMode) {
+            Mode.ERASE -> {
+                erasedInGesture.clear()
+                lastEraseX = startViewX; lastEraseY = startViewY
+                eraseAt(startViewX, startViewY, startViewX, startViewY)
+            }
+            Mode.LASSO -> {
+                lasso.clear()
+                lasso.add(viewport.toDocX(startViewX), viewport.toDocY(startViewY))
+                overlay.invalidate()
+            }
+            Mode.MOVE -> {
+                dragging = false
+                dragDx = 0f; dragDy = 0f
+            }
+            Mode.LINE -> {
+                activeBrush = newBrush()
+                lineStartX = viewport.toDocX(startViewX); lineStartY = viewport.toDocY(startViewY)
+                updateLine(lastPenX, lastPenY)
+            }
+            Mode.INK -> {
+                val brush = newBrush()
+                activeBrush = brush
+                lineStartX = viewport.toDocX(startViewX); lineStartY = viewport.toDocY(startViewY)
+                predictor.record(event!!)
+                activeStrokeId = inProgress.startStroke(event, activePointerId, brush, viewToDoc)
+                if (holdToStraighten) restartHoldTimer(startViewX, startViewY)
+            }
+            Mode.NONE -> Unit
+        }
+    }
+
+    private fun newBrush() =
+        Brush.createWithColorIntArgb(brushFamily, penColor, penSize, BRUSH_EPSILON_PX / viewport.scale)
+
+    private fun continueGesture(event: MotionEvent) {
+        val index = event.findPointerIndex(activePointerId)
+        if (index < 0) return
+        val x = event.getX(index)
+        val y = event.getY(index)
+
+        // A side button reported late switches a fresh ink/line gesture to erase or lasso.
+        if ((mode == Mode.INK || mode == Mode.LINE) && event.eventTime - gestureStartTime < LATE_BUTTON_MS) {
+            buttonMode(event, index)?.let { late ->
+                Log.i(TAG, "late button: switching $mode -> $late after ${event.eventTime - gestureStartTime} ms")
+                abandonDrawing()
+                startMode(late, null)
+            }
+        }
+
+        when (mode) {
+            Mode.ERASE -> {
+                for (h in 0 until event.historySize) {
+                    eraseStep(event.getHistoricalX(index, h), event.getHistoricalY(index, h))
+                }
+                eraseStep(x, y)
+            }
+            Mode.LASSO -> {
+                for (h in 0 until event.historySize) lassoStep(event.getHistoricalX(index, h), event.getHistoricalY(index, h))
+                lassoStep(x, y)
+            }
+            Mode.MOVE -> {
+                if (!dragging) {
+                    dragging = true
+                    committed.invalidate() // hides the selection there; the overlay draws it moving
+                }
+                dragDx = (x - startViewX) / viewport.scale
+                dragDy = (y - startViewY) / viewport.scale
+                overlay.invalidate()
+            }
+            Mode.LINE -> {
+                trackPen(event, index, x, y)
+                updateLine(x, y)
+            }
+            Mode.INK -> {
+                trackPen(event, index, x, y)
+                val id = activeStrokeId ?: return
+                predictor.record(event)
+                val predicted = if (usePrediction) predictor.predict() else null
+                try {
+                    inProgress.addToStroke(event, activePointerId, id, predicted)
+                } finally {
+                    predicted?.recycle()
+                }
+                if (holdToStraighten && hypot(x - holdAnchorX, y - holdAnchorY) > HOLD_TOLERANCE_PX) {
+                    restartHoldTimer(x, y)
+                }
+            }
+            Mode.NONE -> Unit
+        }
+    }
+
+    private fun trackPen(event: MotionEvent, index: Int, x: Float, y: Float) {
+        pathLengthPx += hypot(x - lastPenX, y - lastPenY)
+        lastPenX = x; lastPenY = y
+        recordPressure(event.getPressure(index))
+    }
+
+    private fun endGesture(event: MotionEvent) {
+        removeCallbacks(holdRunnable)
+        when (mode) {
+            Mode.ERASE -> {
+                if (erasedInGesture.isNotEmpty()) history.remove(erasedInGesture.toList())
+                erasedInGesture.clear()
+            }
+            Mode.LASSO -> finishLasso()
+            Mode.MOVE -> finishMove()
+            Mode.LINE -> linePreview?.let { history.add(listOf(it)) }
+            Mode.INK -> activeStrokeId?.let { inProgress.finishStroke(event, activePointerId, it) }
+            Mode.NONE -> Unit
+        }
+        resetGesture()
+    }
+
+    private fun cancelGesture() {
+        removeCallbacks(holdRunnable)
+        if (activePointerId == INVALID) return
+        when (mode) {
+            Mode.ERASE -> erasedInGesture.clear()
+            Mode.INK, Mode.LINE -> abandonDrawing()
+            else -> Unit
+        }
+        resetGesture()
+    }
+
+    /** Drops an in-progress ink stroke or line preview. */
+    private fun abandonDrawing() {
+        removeCallbacks(holdRunnable)
+        activeStrokeId?.let { inProgress.cancelStroke(it) }
+        activeStrokeId = null
+        linePreview = null
+    }
+
+    private fun resetGesture() {
+        val wasDragging = dragging
+        mode = Mode.NONE
+        activePointerId = INVALID
+        activeStrokeId = null
+        activeBrush = null
+        linePreview = null
+        lasso.clear()
+        dragging = false
+        dragDx = 0f; dragDy = 0f
+        if (wasDragging) committed.invalidate()
+        overlay.invalidate()
+    }
+
+    private fun recordPressure(p: Float) {
+        if (p > 0f) { pressureSum += p; pressureCount++ }
+    }
+
+    // ---------------------------------------------------------------- straight lines
+
+    private fun restartHoldTimer(x: Float, y: Float) {
+        holdAnchorX = x; holdAnchorY = y
+        removeCallbacks(holdRunnable)
+        postDelayed(holdRunnable, HOLD_TO_STRAIGHTEN_MS)
+    }
+
+    private fun onPenHeldStill() {
+        if (mode != Mode.INK || pathLengthPx < MIN_LINE_LENGTH_PX) return
+        activeStrokeId?.let { inProgress.cancelStroke(it) }
+        activeStrokeId = null
+        mode = Mode.LINE
+        performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        updateLine(lastPenX, lastPenY)
+    }
+
+    private fun updateLine(viewX: Float, viewY: Float) {
+        val brush = activeBrush ?: return
+        val pressure = if (pressureCount > 0) pressureSum / pressureCount else 0.5f
+        lineAngle = LineAngle.measure(lineStartX, lineStartY, viewport.toDocX(viewX), viewport.toDocY(viewY))
+        linePreview = StraightLine.build(brush, lineStartX, lineStartY, lineAngle.endX, lineAngle.endY, pressure)
+        overlay.invalidate()
+    }
+
+    // ---------------------------------------------------------------- eraser
+
+    private fun eraseStep(x: Float, y: Float) {
+        eraseAt(lastEraseX, lastEraseY, x, y)
+        lastEraseX = x; lastEraseY = y
+    }
+
+    /** Erases strokes touched by the segment between two view points. */
+    private fun eraseAt(vx0: Float, vy0: Float, vx1: Float, vy1: Float) {
+        val x0 = viewport.toDocX(vx0); val y0 = viewport.toDocY(vy0)
+        val x1 = viewport.toDocX(vx1); val y1 = viewport.toDocY(vy1)
+        val r = eraserRadiusPx / viewport.scale
+        val minX = minOf(x0, x1) - r
+        val maxX = maxOf(x0, x1) + r
+        val minY = minOf(y0, y1) - r
+        val maxY = maxOf(y0, y1) + r
+        val pointOnly = x0 == x1 && y0 == y1
+        val box = if (pointOnly) ImmutableBox.fromTwoPoints(minX, minY, maxX, maxY) else null
+        val parallelogram = if (pointOnly) null else
+            ImmutableParallelogram.fromSegmentAndPadding(
+                ImmutableSegment(ImmutableVec(x0, y0), ImmutableVec(x1, y1)), r,
+            )
+        var hit = false
+        for (stroke in history.items) {
+            if (stroke in erasedInGesture) continue
+            val b = boundsOf(stroke) ?: continue
+            if (b.xMax < minX || b.xMin > maxX || b.yMax < minY || b.yMin > maxY) continue
+            val touches = if (box != null) stroke.shape.computeCoverageIsGreaterThan(box, 0f)
+            else stroke.shape.computeCoverageIsGreaterThan(parallelogram!!, 0f)
+            if (touches) {
+                erasedInGesture.add(stroke)
+                hit = true
+            }
+        }
+        cursorX = vx1; cursorY = vy1
+        if (hit) committed.invalidate()
+        overlay.invalidate()
+    }
+
+    // ---------------------------------------------------------------- lasso and selection
+
+    private fun lassoStep(vx: Float, vy: Float) {
+        if (hypot(vx - lastPenX, vy - lastPenY) < LASSO_MIN_STEP_PX) return
+        lastPenX = vx; lastPenY = vy
+        lasso.add(viewport.toDocX(vx), viewport.toDocY(vy))
+        overlay.invalidate()
+    }
+
+    private fun finishLasso() {
+        if (lasso.size < 3) return
+        var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+        for (i in 0 until lasso.size) {
+            minX = minOf(minX, lasso.x(i)); maxX = maxOf(maxX, lasso.x(i))
+            minY = minOf(minY, lasso.y(i)); maxY = maxOf(maxY, lasso.y(i))
+        }
+        val input = StrokeInput()
+        for (stroke in history.items) {
+            val b = boundsOf(stroke) ?: continue
+            if (b.xMax < minX || b.xMin > maxX || b.yMax < minY || b.yMin > maxY) continue
+            val inputs = stroke.inputs
+            val hit = lasso.selects(inputs.size) { i, out ->
+                inputs.populate(i, input)
+                out[0] = input.x; out[1] = input.y
+            }
+            if (hit) selection.add(stroke)
+        }
+        if (selection.isNotEmpty()) {
+            performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            onSelectionChanged?.invoke(selection.size)
+        }
+    }
+
+    private fun finishMove() {
+        if (dragDx == 0f && dragDy == 0f) return
+        val dx = dragDx
+        val dy = dragDy
+        replaceSelection { StrokeOps.translate(it, dx, dy) }
+    }
+
+    /** Selection bounds in document coordinates, or null without a selection. */
+    private fun selectionBounds(out: RectF): RectF? {
+        if (selection.isEmpty()) return null
+        out.set(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+        for (s in selection) {
+            val b = boundsOf(s) ?: continue
+            out.union(b.xMin, b.yMin, b.xMax, b.yMax)
+        }
+        return out
+    }
+
+    private val selectionRect = RectF()
+
+    private fun selectionHit(vx: Float, vy: Float): Boolean {
+        val r = selectionBounds(selectionRect) ?: return false
+        val pad = SELECTION_PAD_PX / viewport.scale
+        return viewport.toDocX(vx) in (r.left - pad)..(r.right + pad) &&
+            viewport.toDocY(vy) in (r.top - pad)..(r.bottom + pad)
+    }
+
+    private fun boundsOf(stroke: Stroke): Box? =
+        boundsCache.getOrPut(stroke) { stroke.shape.computeBoundingBox() ?: return null }
+
+    // ---------------------------------------------------------------- rendering
+
+    /** Background and committed strokes. Invalidated only when they change. */
+    private inner class CommittedLayer(context: Context) : View(context) {
+        override fun onDraw(canvas: Canvas) {
+            backgroundRenderer.draw(canvas, viewport, pageBackground, unitsPerMm, width.toFloat(), height.toFloat())
+            canvas.save()
+            canvas.concat(docToView)
+            for (stroke in history.items) {
+                if (stroke in erasedInGesture) continue
+                if (dragging && stroke in selection) continue
+                renderer.draw(canvas, stroke, docToView)
+            }
+            canvas.restore()
+        }
+    }
+
+    /** Transient feedback, redrawn on every pen move without touching the committed strokes. */
+    private inner class OverlayLayer(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = Color.GRAY
+        }
+        private val lassoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = SELECTION_COLOR
+            pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
+        }
+        private val lassoFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = SELECTION_COLOR and 0x00FFFFFF or 0x14000000
+        }
+        private val labelText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 14f * density
+            isFakeBoldText = true
+        }
+        private val labelBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCC333333.toInt() }
+        private val labelBgSnapped = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE01E88E5.toInt() }
+        private val lassoPath = Path()
+        private val viewRect = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            if (dragging || linePreview != null) {
+                canvas.save()
+                canvas.concat(docToView)
+                if (dragging) {
+                    canvas.translate(dragDx, dragDy)
+                    scratchMatrix.set(docToView)
+                    scratchMatrix.preTranslate(dragDx, dragDy)
+                    for (stroke in history.items) {
+                        if (stroke in selection) renderer.draw(canvas, stroke, scratchMatrix)
+                    }
+                } else {
+                    linePreview?.let { renderer.draw(canvas, it, docToView) }
+                }
+                canvas.restore()
+            }
+            if (linePreview != null) drawAngleLabel(canvas)
+
+            if (mode == Mode.LASSO && lasso.size > 1) {
+                lassoPath.rewind()
+                lassoPath.moveTo(viewport.toViewX(lasso.x(0)), viewport.toViewY(lasso.y(0)))
+                for (i in 1 until lasso.size) lassoPath.lineTo(viewport.toViewX(lasso.x(i)), viewport.toViewY(lasso.y(i)))
+                canvas.drawPath(lassoPath, lassoFill)
+                canvas.drawPath(lassoPath, lassoPaint)
+            }
+            selectionBounds(selectionRect)?.let { r ->
+                val pad = SELECTION_PAD_PX
+                viewRect.set(
+                    viewport.toViewX(r.left + dragDx) - pad, viewport.toViewY(r.top + dragDy) - pad,
+                    viewport.toViewX(r.right + dragDx) + pad, viewport.toViewY(r.bottom + dragDy) + pad,
+                )
+                canvas.drawRect(viewRect, lassoFill)
+                canvas.drawRect(viewRect, lassoPaint)
+            }
+            if (!cursorX.isNaN() && (mode == Mode.ERASE || tool == Tool.ERASER)) {
+                canvas.drawCircle(cursorX, cursorY, eraserRadiusPx, cursorPaint)
+            }
+        }
+
+        /** Angle bubble above-right of the line's end point, kept inside the view. */
+        private fun drawAngleLabel(canvas: Canvas) {
+            val text = LineAngle.format(lineAngle.degrees)
+            val pad = 6f * density
+            val w = labelText.measureText(text) + 2 * pad
+            val h = labelText.textSize + 2 * pad
+            val ex = viewport.toViewX(lineAngle.endX)
+            val ey = viewport.toViewY(lineAngle.endY)
+            val left = (ex + LABEL_OFFSET_DP * density).coerceIn(0f, width - w)
+            val top = (ey - LABEL_OFFSET_DP * density - h).coerceIn(0f, height - h)
+            viewRect.set(left, top, left + w, top + h)
+            canvas.drawRoundRect(viewRect, h / 2, h / 2, if (lineAngle.snapped) labelBgSnapped else labelBg)
+            canvas.drawText(text, left + pad, top + pad - labelText.ascent() * 0.92f, labelText)
+        }
+    }
+
+    companion object {
+        /** Logical sketch page width in document units. */
+        const val SKETCH_PAGE_WIDTH = 1000f
+
+        /** Physical width the sketch page represents, for mm-based grid spacing (A4 width). */
+        const val SKETCH_PAGE_WIDTH_MM = 210f
+
+        /** Lower side button of the Lenovo Precision Pen 2 (verified on device). */
+        const val ERASE_BUTTON = MotionEvent.BUTTON_STYLUS_PRIMARY
+
+        /** Upper side button of the Lenovo Precision Pen 2 (verified on device). */
+        const val LASSO_BUTTON = MotionEvent.BUTTON_STYLUS_SECONDARY
+
+        private const val TAG = "InkNotes"
+        private const val INVALID = -1
+        private const val PEN_NEARBY_GRACE_MS = 300L
+        private const val LATE_BUTTON_MS = 250L
+        private const val BRUSH_EPSILON_PX = 0.1f
+        private const val HOLD_TO_STRAIGHTEN_MS = 400L
+        private const val HOLD_TOLERANCE_PX = 12f
+        private const val MIN_LINE_LENGTH_PX = 40f
+        private const val LASSO_MIN_STEP_PX = 3f
+        private const val SELECTION_PAD_PX = 10f
+        private const val COPY_OFFSET_PX = 24f
+        private const val LABEL_OFFSET_DP = 14f
+        private const val SELECTION_COLOR = 0xFF1E88E5.toInt()
+
+        private fun identitySet(): MutableSet<Stroke> = Collections.newSetFromMap(IdentityHashMap())
+    }
+}

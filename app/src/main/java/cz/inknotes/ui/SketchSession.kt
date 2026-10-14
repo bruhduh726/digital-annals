@@ -1,0 +1,84 @@
+package cz.inknotes.ui
+
+import androidx.ink.strokes.Stroke
+import cz.inknotes.canvas.BackgroundStyle
+import cz.inknotes.canvas.InkConvert
+import cz.inknotes.canvas.PageBackground
+import cz.inknotes.svg.SketchData
+import cz.inknotes.svg.SvgOptions
+import cz.inknotes.svg.SvgReader
+import cz.inknotes.svg.SvgWriter
+import cz.inknotes.vault.DocumentStore
+import cz.inknotes.vault.FileNames
+import cz.inknotes.vault.FileStamp
+import cz.inknotes.vault.VaultFs
+import java.time.LocalDateTime
+import kotlinx.coroutines.sync.Mutex
+
+/**
+ * One sketch being edited: where it lives, the file stamp when it was opened (to detect sync
+ * changes), and load/save. Call from a background thread; saves must not run concurrently.
+ */
+class SketchSession(
+    private val fs: VaultFs,
+    private val inkDir: String,
+    /** Vault-relative path, or null for a sketch that has not been saved yet. */
+    path: String?,
+) {
+    var path: String? = path
+        private set
+    var stamp: FileStamp? = null
+        private set
+
+    /** Unsaved local edits. Set on the main thread, read by saves. */
+    @Volatile
+    var dirty = false
+
+    /** Serializes load and save. */
+    val lock = Mutex()
+
+    private val store = DocumentStore(fs)
+
+    class Loaded(val strokes: List<Stroke>, val background: PageBackground)
+
+    class NotEditableException(message: String) : Exception(message)
+
+    fun load(): Loaded {
+        val p = path ?: return Loaded(emptyList(), PageBackground())
+        val stampBefore = fs.stat(p)
+        val text = String(fs.readBytes(p), Charsets.UTF_8)
+        val data = SvgReader.read(text)
+            ?: throw NotEditableException("${p.substringAfterLast('/')} was not made by InkNotes and has no editable strokes.")
+        stamp = stampBefore
+        return Loaded(data.strokes.map(InkConvert::fromModel), backgroundOf(data))
+    }
+
+    /** True if the file changed or vanished since it was opened or saved here. */
+    fun changedExternally(): Boolean {
+        val p = path ?: return false
+        return store.changedSince(p, stamp)
+    }
+
+    /** Returns null when there was nothing to save (a new, empty sketch). */
+    fun save(strokes: List<Stroke>, background: PageBackground, options: SvgOptions): DocumentStore.SaveResult? {
+        if (path == null && strokes.isEmpty()) return null
+        val target = path ?: FileNames.unique("$inkDir/${FileNames.sketchName(LocalDateTime.now())}") { fs.exists(it) }
+        val data = SketchData(
+            background = background.style.name.lowercase(),
+            backgroundSpacingMm = background.spacingMm,
+            strokes = strokes.map(InkConvert::toModel),
+        )
+        val svg = SvgWriter.write(data, strokes.map(InkConvert::outlines), options)
+        val result = store.save(target, stamp, svg.toByteArray(Charsets.UTF_8))
+        // After a conflict, keep editing the conflict copy so the synced version stays untouched.
+        path = result.path
+        stamp = result.stamp
+        return result
+    }
+
+    private fun backgroundOf(data: SketchData) = PageBackground(
+        style = BackgroundStyle.entries.firstOrNull { it.name.equals(data.background, ignoreCase = true) }
+            ?: BackgroundStyle.DOTS,
+        spacingMm = data.backgroundSpacingMm,
+    )
+}
