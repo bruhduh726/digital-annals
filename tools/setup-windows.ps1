@@ -79,3 +79,6 @@ Write-Host ""
 Write-Host "Done. Connect the tablet (USB debugging on) and run:" -ForegroundColor Green
 Write-Host "  .\gradlew installDebug"
 Write-Host "adb is at $SdkDir\platform-tools\adb.exe"
+Write-Host ""
+$answer = Read-Host "Create the 'InkNotes Live' desktop shortcut for the PC live viewer? [Y/n]"
+if ($answer -notmatch '^[nN]') { & (Join-Path $PSScriptRoot "InkNotesLive.ps1") -InstallShortcut }

@@ -78,6 +78,18 @@ class Viewport(val pageWidth: Float) {
         clamp()
     }
 
+    /**
+     * Shows the document rectangle ([x], [y], [width], [height]) as large as fits, centred
+     * (within the zoom and scroll limits). Used when the PC live viewer moves the tablet's view.
+     */
+    fun showRect(x: Float, y: Float, width: Float, height: Float) {
+        if (viewWidth <= 0f || width <= 0f || height <= 0f) return
+        scale = min(viewWidth / width, viewHeight / height).coerceIn(minScale, maxScale)
+        tx = viewWidth / 2f - (x + width / 2f) * scale
+        ty = viewHeight / 2f - (y + height / 2f) * scale
+        clamp()
+    }
+
     /** Copies the transform into a 9-value affine matrix (android.graphics.Matrix order). */
     fun docToViewValues(out: FloatArray) {
         out[0] = scale; out[1] = 0f; out[2] = tx

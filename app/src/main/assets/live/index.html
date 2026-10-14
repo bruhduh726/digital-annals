@@ -22,6 +22,9 @@
   #page { color: var(--muted); min-width: 70px; text-align: right; }
   canvas { position: fixed; top: 44px; left: 0; display: block; cursor: grab; touch-action: none; }
   canvas.dragging { cursor: grabbing; }
+  canvas.move { cursor: move; }
+  canvas.nwse { cursor: nwse-resize; }
+  canvas.nesw { cursor: nesw-resize; }
   #empty { position: fixed; inset: 44px 0 0 0; display: none; align-items: center; justify-content: center; color: var(--muted); font-size: 16px; text-align: center; }
   kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; background: #fff; font-size: 12px; }
   #help { color: var(--muted); font-size: 12px; white-space: nowrap; }
@@ -33,7 +36,7 @@
   <span id="title">InkNotes Live</span>
   <span id="status">Connecting…</span>
   <span class="spacer"></span>
-  <span id="help"><kbd>Wheel</kbd> scroll · <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> zoom · drag to pan · <kbd>F</kbd> fit · <kbd>T</kbd> follow</span>
+  <span id="help"><kbd>Wheel</kbd> scroll · <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> zoom · drag to pan · drag the blue frame to move the tablet · <kbd>F</kbd> fit · <kbd>T</kbd> follow</span>
   <span id="page"></span>
   <button id="zoomOut" title="Zoom out (-)">−</button>
   <span id="zoom">100%</span>
@@ -69,7 +72,7 @@ const W = () => innerWidth, H = () => innerHeight - 44;
 const pageWidth = () => doc ? doc.pageWidth : 1000;
 function fitWidth(keepDocY) {
   const y = keepDocY ?? toDocY(0);
-  view.scale = (W() - 32) / pageWidth();
+  view.scale = Math.max(W() - 32, 100) / pageWidth();
   view.tx = 16; view.ty = -y * view.scale + 8;
   clamp(); dirty = true;
 }
@@ -149,14 +152,22 @@ function draw() {
     ctx.fill(s.path, "nonzero");
   }
   ctx.globalAlpha = 1;
-  if (tablet && !follow) {
-    ctx.setLineDash([8 / view.scale, 6 / view.scale]);
+  const t = frameRect();
+  if (t && !follow) {
+    const active = frameDrag || hover;
+    if (active) { ctx.fillStyle = "rgba(30,136,229,.07)"; ctx.fillRect(t.x, t.y, t.width, t.height); }
+    if (!frameDrag) ctx.setLineDash([8 / view.scale, 6 / view.scale]);
     ctx.lineWidth = 2 / view.scale;
     ctx.strokeStyle = "rgba(30,136,229,.9)";
-    ctx.strokeRect(tablet.x, tablet.y, tablet.width, tablet.height);
+    ctx.strokeRect(t.x, t.y, t.width, t.height);
     ctx.setLineDash([]);
+    if (active) {
+      const h = HANDLE / view.scale;
+      ctx.fillStyle = "#fff";
+      for (const [cx, cy] of corners(t)) { ctx.fillRect(cx - h / 2, cy - h / 2, h, h); ctx.strokeRect(cx - h / 2, cy - h / 2, h, h); }
+    }
   }
-  el("zoom").textContent = Math.round(view.scale / ((W() - 32) / pageWidth()) * 100) + "%";
+  el("zoom").textContent = Math.round(view.scale / (Math.max(W() - 32, 100) / pageWidth()) * 100) + "%";
   if (doc.kind === "notebook" && doc.pages.length) {
     const mid = toDocY(H() / 2);
     let n = doc.pages.findIndex(p => mid < p.top + p.height + 7);
@@ -218,7 +229,7 @@ async function changesLoop() {
       version = ch.version;
       if (ch.added.length || ch.removed.length || ch.reset) dirty = true;
     } catch (e) {
-      setStatus("Tablet not connected — run tools\\live-viewer.bat", "off");
+      setStatus("Tablet not connected — plug it in via USB and open InkNotes", "off");
       doc = null;
       await sleep(2000);
     }
@@ -232,25 +243,96 @@ async function viewportLoop() {
       if (v && doc && v.docId === doc.id) {
         const moved = !tablet || v.x !== tablet.x || v.y !== tablet.y || v.width !== tablet.width;
         tablet = v;
+        if (moved && !frameDrag && !sending) localUntil = 0;   // the tablet has followed; show its real view
         if (moved) { if (follow) showTabletRect(); dirty = true; }
       }
     } catch (e) { /* the changes loop reports connection problems */ }
-    await sleep(follow ? 250 : 700);
+    await sleep(follow || frameDrag || performance.now() < localUntil ? 200 : 700);
   }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// ------------------------------------------------------------------ moving the tablet's view
+// Dragging the blue frame moves the tablet's view; dragging a corner resizes it (zooms the tablet).
+const HANDLE = 10;                // corner handle size, screen px
+let frameDrag = null;            // {mode: "move"|corner index, rect at start, doc point at start}
+let localFrame = null;           // frame as dragged here, until the tablet reports its real view
+let localUntil = 0;
+let hover = false;
+let sending = false, pendingShow = null;
+
+function frameRect() { return localFrame && (frameDrag || performance.now() < localUntil) ? localFrame : tablet; }
+const corners = r => [[r.x, r.y], [r.x + r.width, r.y], [r.x + r.width, r.y + r.height], [r.x, r.y + r.height]];
+function hitFrame(px, py) {
+  const t = frameRect();
+  if (!t || follow) return null;
+  const x = toDocX(px), y = toDocY(py), tol = (HANDLE + 4) / view.scale;
+  const i = corners(t).findIndex(([cx, cy]) => Math.abs(x - cx) <= tol && Math.abs(y - cy) <= tol);
+  if (i >= 0) return i;
+  return x >= t.x && x <= t.x + t.width && y >= t.y && y <= t.y + t.height ? "move" : null;
+}
+function showOnTablet(r) {
+  pendingShow = r;
+  if (sending || !doc) return;
+  sending = true;
+  const q = pendingShow; pendingShow = null;
+  fetch(`/api/show?doc=${doc.id}&x=${q.x}&y=${q.y}&w=${q.width}&h=${q.height}`, { method: "POST", headers: { "X-InkNotes": "1" } })
+    .catch(() => {})
+    .finally(() => { sending = false; if (pendingShow) showOnTablet(pendingShow); });
+}
+function dragFrame(px, py) {
+  const d = frameDrag, s = d.rect, x = toDocX(px), y = toDocY(py);
+  let r;
+  if (d.mode === "move") {
+    r = { x: s.x + x - d.x, y: s.y + y - d.y, width: s.width, height: s.height };
+  } else {
+    // Resize around the opposite corner, keeping the tablet's aspect ratio.
+    const [ax, ay] = corners(s)[(d.mode + 2) % 4];
+    const aspect = s.height / s.width;
+    const minW = pageWidth() / 10, maxW = pageWidth() * 4;    // the tablet's zoom limits
+    const w = Math.min(Math.max(Math.max(Math.abs(x - ax), Math.abs(y - ay) / aspect), minW), maxW);
+    const h = w * aspect;
+    r = { x: x < ax ? ax - w : ax, y: y < ay ? ay - h : ay, width: w, height: h };
+  }
+  localFrame = r; dirty = true;
+  showOnTablet(r);
+}
+function setCursor(hit) {
+  cv.classList.toggle("move", hit === "move");
+  cv.classList.toggle("nwse", hit === 0 || hit === 2);
+  cv.classList.toggle("nesw", hit === 1 || hit === 3);
+  if (hover !== (hit !== null)) { hover = hit !== null; dirty = true; }
+}
+
 // ------------------------------------------------------------------ input
 let drag = null;
-cv.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY }; cv.setPointerCapture(e.pointerId); cv.classList.add("dragging"); });
+cv.addEventListener("pointerdown", e => {
+  cv.setPointerCapture(e.pointerId);
+  const px = e.clientX, py = e.clientY - 44;
+  const hit = hitFrame(px, py);
+  if (hit !== null) { frameDrag = { mode: hit, rect: { ...frameRect() }, x: toDocX(px), y: toDocY(py) }; return; }
+  drag = { x: e.clientX, y: e.clientY }; cv.classList.add("dragging");
+});
 cv.addEventListener("pointermove", e => {
-  if (!drag) return;
+  if (frameDrag) { dragFrame(e.clientX, e.clientY - 44); return; }
+  if (!drag) { setCursor(hitFrame(e.clientX, e.clientY - 44)); return; }
   view.tx += e.clientX - drag.x; view.ty += e.clientY - drag.y;
   drag = { x: e.clientX, y: e.clientY };
   if (follow) setFollow(false);
   clamp(); dirty = true;
 });
-const endDrag = () => { drag = null; cv.classList.remove("dragging"); };
+// Double-click: move the tablet's view there (centred, same zoom).
+cv.addEventListener("dblclick", e => {
+  const t = frameRect();
+  if (!t || follow) return;
+  const r = { x: toDocX(e.clientX) - t.width / 2, y: toDocY(e.clientY - 44) - t.height / 2, width: t.width, height: t.height };
+  localFrame = r; localUntil = performance.now() + 1500; dirty = true;
+  showOnTablet(r);
+});
+const endDrag = () => {
+  if (frameDrag) { frameDrag = null; localUntil = performance.now() + 1500; dirty = true; }
+  drag = null; cv.classList.remove("dragging");
+};
 cv.addEventListener("pointerup", endDrag); cv.addEventListener("pointercancel", endDrag);
 cv.addEventListener("wheel", e => {
   e.preventDefault();

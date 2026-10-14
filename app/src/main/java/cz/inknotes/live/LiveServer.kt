@@ -19,6 +19,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.net.URLDecoder
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -29,7 +30,8 @@ import kotlin.math.roundToInt
  * (tools/live-viewer.bat). Only adb (shell uid) and this app may connect.
  *
  * Routes: `/` viewer page, `/api/doc`, `/api/changes?doc=&since=` (long poll),
- * `/api/viewport`, `/api/page?doc=&i=&w=` (PDF page as PNG).
+ * `/api/viewport`, `/api/page?doc=&i=&w=` (PDF page as PNG), and
+ * `POST /api/show?doc=&x=&y=&w=&h=` which moves the tablet's view (dragging its frame on the PC).
  */
 object LiveServer {
 
@@ -41,6 +43,8 @@ object LiveServer {
     val share = LiveShare<Stroke>(::shapeOf, firstDocId = ((System.currentTimeMillis() / 1000) % 1_000_000).toInt() * 100)
 
     @Volatile private var pdf: File? = null
+    /** The canvas showing the shared document, for moving its view from the PC. */
+    @Volatile private var canvas: WeakReference<InkCanvasView>? = null
     @Volatile private var started = false
     private lateinit var appContext: Context
     private val json = Json { encodeDefaults = true }
@@ -80,6 +84,7 @@ object LiveServer {
 
     fun close() {
         pdf = null
+        canvas = null
         share.close()
     }
 
@@ -88,6 +93,7 @@ object LiveServer {
 
     /** Shares which part of the document the tablet shows. */
     fun shareViewport(v: InkCanvasView) {
+        canvas = WeakReference(v)
         if (v.width == 0) return
         val vp = v.viewport
         share.setViewport(vp.toDocX(0f), vp.toDocY(0f), v.width / vp.scale, v.height / vp.scale)
@@ -114,13 +120,23 @@ object LiveServer {
                 }
                 val input = s.inputStream
                 val out = s.outputStream
-                val requestLine = readHead(input) ?: return
-                val parts = requestLine.split(' ')
-                if (parts.size < 2 || parts[0] != "GET") return respond(out, 405, "text/plain", "Method not allowed".toByteArray())
+                val head = readHead(input) ?: return
+                val parts = head.first().split(' ')
+                if (parts.size < 2) return
+                val headers = head.drop(1).filter { ':' in it }
+                    .associate { it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim() }
+                // Only pages served from localhost (not other web sites via DNS rebinding).
+                val host = headers["host"]?.substringBeforeLast(':')
+                if (host != "localhost" && host != "127.0.0.1") return respond(out, 403, "text/plain", "Forbidden".toByteArray())
                 val target = parts[1]
                 val path = target.substringBefore('?')
                 val query = parseQuery(target.substringAfter('?', ""))
-                route(path, query, out)
+                when {
+                    parts[0] == "GET" -> route(path, query, out)
+                    // The custom header forces a CORS preflight, which other sites' pages cannot pass.
+                    parts[0] == "POST" && path == "/api/show" && headers["x-inknotes"] == "1" -> show(query, out)
+                    else -> respond(out, 405, "text/plain", "Method not allowed".toByteArray())
+                }
             }.onFailure { Log.w(TAG, "live viewer request failed", it) }
         }
     }
@@ -153,6 +169,17 @@ object LiveServer {
         }
     }
 
+    private fun show(q: Map<String, String>, out: OutputStream) {
+        val doc = q["doc"]?.toIntOrNull()
+        val r = listOf("x", "y", "w", "h").map { q[it]?.toFloatOrNull() }
+        val v = canvas?.get()
+        if (doc == null || r.any { it == null || !it.isFinite() } || v == null || share.currentDoc?.id != doc) {
+            return respond(out, 404, "text/plain", "document closed".toByteArray())
+        }
+        v.post { if (share.currentDoc?.id == doc) v.showDocRect(r[0]!!, r[1]!!, r[2]!!, r[3]!!) }
+        respondJson(out, "{}")
+    }
+
     private fun renderPage(docId: Int, file: File, index: Int, width: Int): ByteArray? = synchronized(renderLock) {
         val r = renderer?.takeIf { it.first == docId }?.second ?: run {
             renderer?.second?.let { runCatching { it.close() } }
@@ -172,8 +199,8 @@ object LiveServer {
         }
     }
 
-    /** Reads the request head; returns the request line. */
-    private fun readHead(input: InputStream): String? {
+    /** Reads the request head; returns its lines (request line first). Request bodies are not used. */
+    private fun readHead(input: InputStream): List<String>? {
         val head = StringBuilder()
         while (head.length < 16_384) {
             val b = input.read()
@@ -181,7 +208,7 @@ object LiveServer {
             head.append(b.toChar())
             if (head.endsWith("\r\n\r\n") || head.endsWith("\n\n")) break
         }
-        return head.lineSequence().firstOrNull()?.trim()
+        return head.lines().map { it.trim() }.filter { it.isNotEmpty() }.takeIf { it.isNotEmpty() }
     }
 
     private fun parseQuery(q: String): Map<String, String> =
@@ -192,7 +219,7 @@ object LiveServer {
     private fun respondJson(out: OutputStream, body: String) = respond(out, 200, "application/json; charset=utf-8", body.toByteArray())
 
     private fun respond(out: OutputStream, status: Int, type: String, body: ByteArray, cacheable: Boolean = false) {
-        val reason = when (status) { 200 -> "OK"; 400 -> "Bad Request"; 404 -> "Not Found"; 405 -> "Method Not Allowed"; 410 -> "Gone"; else -> "Error" }
+        val reason = when (status) { 200 -> "OK"; 400 -> "Bad Request"; 403 -> "Forbidden"; 404 -> "Not Found"; 405 -> "Method Not Allowed"; 410 -> "Gone"; else -> "Error" }
         val head = buildString {
             append("HTTP/1.1 $status $reason\r\n")
             append("Content-Type: $type\r\n")

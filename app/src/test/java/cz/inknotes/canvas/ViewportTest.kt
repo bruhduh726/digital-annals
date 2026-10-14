@@ -83,4 +83,21 @@ class ViewportTest {
         assertEquals(1.2f, v.scale, eps)
         assertEquals(topDocY, v.toDocY(0f), eps)
     }
+
+    @Test
+    fun showRectZoomsAndCentresTheRectangle() {
+        val v = viewport()
+        v.showRect(200f, 3000f, 250f, 150f) // same aspect as the 2000x1200 view
+        assertEquals(8f, v.scale, eps)
+        assertEquals(200f, v.toDocX(0f), eps)
+        assertEquals(3000f, v.toDocY(0f), eps)
+        assertEquals(3150f, v.toDocY(1200f), eps)
+    }
+
+    @Test
+    fun showRectStaysWithinZoomLimits() {
+        val v = viewport()
+        v.showRect(0f, 0f, 1f, 1f)
+        assertEquals(v.maxScale, v.scale, eps)
+    }
 }

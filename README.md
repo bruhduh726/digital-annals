@@ -25,10 +25,14 @@ ordinary files in one vault folder, synced two-way with Nextcloud by the app its
 - **Fingers**: pan, pinch zoom, double-tap to fit the page width; the padlock disables them.
 - **Notebooks**: New note → Handwritten creates a PDF (dots, lines, grid or blank). Ink is stored as
   standard PDF annotations, so it shows in any PDF reader; pages are added and deleted from the page bar.
-- **PC live viewer**: with the tablet on USB, run `tools\live-viewer.bat` (Linux/macOS: `tools/live-viewer.sh`).
-  The browser shows the sketch or notebook open on the tablet, updated as you write, with its own
-  pan/zoom (wheel scrolls, Ctrl+wheel zooms, F fits width, T follows the tablet). It works over the
-  USB debugging connection only; nothing is exposed to the network.
+- **PC live viewer**: double-click **InkNotes Live** on the desktop (created by
+  `tools\InkNotesLive.ps1 -InstallShortcut`; the setup script offers it). It sits in the tray, waits
+  for the tablet on USB, keeps the connection alive and opens the viewer window, which shows the
+  sketch or notebook open on the tablet with its own pan/zoom (wheel scrolls, Ctrl+wheel zooms,
+  F fits width, T follows the tablet). The blue frame is the tablet's view: drag it to move the
+  tablet, drag a corner to zoom it, double-click anywhere to send the tablet there. Works over the
+  USB debugging connection only; nothing is exposed to the network. Without the shortcut:
+  `tools\live-viewer.bat` (Linux/macOS: `tools/live-viewer.sh`).
 - **Sync**: Settings → Nextcloud sync. Choose the server folder that mirrors the vault and which
   vault folders to sync. Syncs after each save and when the app opens; nothing is ever overwritten
   (both versions are kept as `name (conflict …).ext`).

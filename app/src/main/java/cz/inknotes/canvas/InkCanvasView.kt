@@ -256,6 +256,13 @@ class InkCanvasView(
         onViewportChanged()
     }
 
+    /** Shows the given document rectangle (from the PC live viewer); ignored while drawing. */
+    fun showDocRect(x: Float, y: Float, width: Float, height: Float) {
+        if (mode != Mode.NONE) return
+        viewport.showRect(x, y, width, height)
+        onViewportChanged()
+    }
+
     /** Replaces all strokes (e.g. after opening a file); clears undo history. */
     fun loadStrokes(strokes: List<Stroke>) {
         clearSelection()
