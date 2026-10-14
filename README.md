@@ -25,7 +25,7 @@ ordinary files in one vault folder, synced two-way with Nextcloud by the app its
 - **Fingers**: pan, pinch zoom, double-tap to fit the page width; the padlock disables them.
 - **Notebooks**: New note → Handwritten creates a PDF (dots, lines, grid or blank). Ink is stored as
   standard PDF annotations, so it shows in any PDF reader; pages are added and deleted from the page bar.
-- **PC live viewer**: with the tablet on USB, run `toolsive-viewer.bat` (Linux/macOS: `tools/live-viewer.sh`).
+- **PC live viewer**: with the tablet on USB, run `tools\live-viewer.bat` (Linux/macOS: `tools/live-viewer.sh`).
   The browser shows the sketch or notebook open on the tablet, updated as you write, with its own
   pan/zoom (wheel scrolls, Ctrl+wheel zooms, F fits width, T follows the tablet). It works over the
   USB debugging connection only; nothing is exposed to the network.
