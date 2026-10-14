@@ -40,6 +40,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { compose = true }
+    // Lets PdfBox-Android run in JVM unit tests (its android.util.Log calls become no-ops).
+    testOptions { unitTests.isReturnDefaultValues = true }
 }
 
 kotlin {
@@ -67,6 +69,7 @@ dependencies {
     implementation(libs.commonmark.tables)
     implementation(libs.commonmark.strikethrough)
     implementation(libs.commonmark.tasklist)
+    implementation(libs.pdfbox.android)
     testImplementation(libs.junit)
     testImplementation(libs.okhttp.mockwebserver)
 }

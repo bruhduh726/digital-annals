@@ -13,7 +13,8 @@ ordinary files in one vault folder, synced two-way with Nextcloud by the app its
 | M3 Vault + SVG sketches (atomic writes, conflict copies, gallery) | done |
 | S1 Built-in Nextcloud sync (WebDAV, Login Flow v2) | done |
 | M4 Markdown notes (browser, editor, preview, insert sketch at cursor) | in testing |
-| P0 PDF spike → M5 PDF annotation → M6 handwritten PDF notebooks → M7 polish | planned |
+| P0 PDF spike (PdfBox-Android + PdfRenderer, see docs/P0-pdf-spike.md) | done |
+| M6 handwritten PDF notebooks → M5 PDF annotation → M7 polish | planned |
 
 ## Using it
 
