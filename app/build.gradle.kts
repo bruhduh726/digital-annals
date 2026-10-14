@@ -41,7 +41,11 @@ android {
     }
     buildFeatures { compose = true }
     // Lets PdfBox-Android run in JVM unit tests (its android.util.Log calls become no-ops).
-    testOptions { unitTests.isReturnDefaultValues = true }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        // Small like the tablet's app heap (512 MB), so memory regressions show up in tests.
+        unitTests.all { it.maxHeapSize = "256m" }
+    }
 }
 
 kotlin {

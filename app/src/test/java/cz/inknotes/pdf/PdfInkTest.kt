@@ -62,6 +62,14 @@ class PdfInkTest {
         }
     }
 
+    /** Regression: each new stroke used to reserve ~800 KB (two private scratch files). The test JVM has 256 MB. */
+    @Test
+    fun manyNewStrokesFitInMemory() {
+        val strokes = (0 until 1000).map(::pageStroke)
+        val out = saveIncremental(notebook()) { PdfInk.write(it, 0, strokes) }
+        PDDocument.load(out).use { doc -> assertEquals(1000, PdfInk.read(doc, 0).size) }
+    }
+
     @Test
     fun annotationsAreStandardInkWithAppearance() {
         val out = saveIncremental(notebook()) { PdfInk.write(it, 0, listOf(pageStroke(0))) }

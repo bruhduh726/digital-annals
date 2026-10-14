@@ -61,7 +61,7 @@ object PdfInk {
         for (a in existing) dataOf(a)?.let { reusable.getOrPut(it) { ArrayDeque() }.addLast(a) }
         val ours = strokes.mapNotNull { s ->
             val data = json.encodeToString(InkStroke.serializer(), s.stroke)
-            reusable[data]?.removeFirstOrNull() ?: annotation(s, data, box)
+            reusable[data]?.removeFirstOrNull() ?: annotation(doc, s, data, box)
         }
         val updated = foreign + ours
         if (updated.size == existing.size && updated.indices.all { updated[it].cosObject === existing[it].cosObject }) return false
@@ -77,7 +77,7 @@ object PdfInk {
         else -> null
     }
 
-    private fun annotation(s: PageStroke, data: String, box: PDRectangle): PDAnnotation? {
+    private fun annotation(doc: PDDocument, s: PageStroke, data: String, box: PDRectangle): PDAnnotation? {
         val polys = s.outlines.filter { it.size >= 6 }
         if (polys.isEmpty()) return null
         // Outline bounds in PDF coordinates (y up, origin at the media box).
@@ -124,14 +124,17 @@ object PdfInk {
             }
         })
         dict.setItem(COSName.getPDFName("InkList"), ink)
-        dict.setItem(COSName.AP, COSDictionary().apply { setItem(COSName.N, appearance(rect, pdfPolys, r, g, b, alpha)) })
+        dict.setItem(COSName.AP, COSDictionary().apply { setItem(COSName.N, appearance(doc, rect, pdfPolys, r, g, b, alpha)) })
         // Compressed stream: the stroke JSON shrinks to about a quarter.
-        dict.setItem(DATA_KEY, COSStream().also { st -> st.createOutputStream(COSName.FLATE_DECODE).use { it.write(data.toByteArray(Charsets.UTF_8)) } })
+        dict.setItem(DATA_KEY, doc.document.createCOSStream().also { st -> st.createOutputStream(COSName.FLATE_DECODE).use { it.write(data.toByteArray(Charsets.UTF_8)) } })
         return PDAnnotation.createAnnotation(dict)
     }
 
+    // Streams come from the document's scratch file: a bare COSStream() creates its own scratch
+    // file, which reserves ~400 KB up front, so a few hundred new strokes ran out of memory.
+
     /** Form XObject filling the outline polygons; BBox equals the annotation rect, so no matrix. */
-    private fun appearance(rect: PDRectangle, polys: List<FloatArray>, r: Float, g: Float, b: Float, alpha: Float): COSStream {
+    private fun appearance(doc: PDDocument, rect: PDRectangle, polys: List<FloatArray>, r: Float, g: Float, b: Float, alpha: Float): COSStream {
         val sb = StringBuilder()
         if (alpha < 1f) sb.append("/GS0 gs\n")
         sb.append(n(r)).append(' ').append(n(g)).append(' ').append(n(b)).append(" rg\n")
@@ -145,7 +148,7 @@ object PdfInk {
             sb.append("h\n")
         }
         sb.append("f\n")
-        val stream = COSStream()
+        val stream = doc.document.createCOSStream()
         stream.setName(COSName.TYPE, "XObject")
         stream.setName(COSName.SUBTYPE, "Form")
         stream.setItem(COSName.BBOX, rect.cosArray)
