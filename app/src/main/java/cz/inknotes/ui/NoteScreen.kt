@@ -92,6 +92,7 @@ fun NoteScreen(
     var matchIndex by remember { mutableIntStateOf(0) }
     var leaving by remember { mutableStateOf(false) }
     val editorFocus = remember { FocusRequester() }
+    val images = remember(fs) { NoteImages(fs) }
 
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
 
@@ -203,11 +204,11 @@ fun NoteScreen(
             if (!state.loaded) return@Column
             if (state.preview) {
                 MarkdownPreview(
-                    fs = fs,
+                    images = images,
                     notePath = state.path,
                     markdown = state.value.text,
-                    initialScrollY = state.previewScrollY,
-                    onScrollSaved = { state.previewScrollY = it },
+                    scroll = state.previewScroll,
+                    onScrollSaved = { state.previewScroll = it },
                     onOpen = { target ->
                         when {
                             target.endsWith(".svg", ignoreCase = true) -> leave { onOpenSketch(target) }

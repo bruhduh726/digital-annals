@@ -154,30 +154,19 @@ class MarkdownTest {
     }
 
     @Test
+    fun parserKnowsGfmTablesTasksAndImages() {
+        val doc = MarkdownParser.parse("| a |\n|---|\n| 1 |\n\n- [x] done\n\n![](../ink/s.svg)\n")
+        val kinds = generateSequence(doc.firstChild) { it.next }.map { it.javaClass.simpleName }.toList()
+        assertEquals(listOf("TableBlock", "BulletList", "Paragraph"), kinds)
+        val image = doc.lastChild.firstChild as org.commonmark.node.Image
+        assertEquals("ink/s.svg", RelativePath.resolve("notes/n.md", image.destination))
+    }
+
+    @Test
     fun createNote() {
         val fs = FileVaultFs(tmp.newFolder("v"))
         assertEquals("# Ideas\n\n", NoteFile.create(fs, "PhD/Ideas.md"))
         assertTrue(runCatching { NoteFile.create(fs, "PhD/Ideas.md") }.isFailure)
     }
 
-    // ---------------------------------------------------------------- rendering
-
-    @Test
-    fun renderRewritesVaultImagesAndNoteLinks() {
-        val md = "# T\n\n![](../attachments/ink/my%20graph.svg)\n\n[next](other.md) [web](https://example.com)\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
-        val html = MarkdownRenderer.renderPage(md, "PhD/n.md") { if (it.endsWith(".svg")) "123" else null }
-        assertTrue(html, html.contains("src=\"https://vault.inknotes.invalid/attachments/ink/my%20graph.svg?v=123\""))
-        assertTrue(html.contains("data-vault-path=\"attachments/ink/my graph.svg\""))
-        assertTrue(html.contains("class=\"sketch\""))
-        assertTrue(html.contains("data-vault-path=\"PhD/other.md\""))
-        assertTrue(html.contains("href=\"https://example.com\""))
-        assertTrue(html.contains("<table>"))
-    }
-
-    @Test
-    fun vaultUrlRoundTrip() {
-        val p = "attachments/ink/a b (conflict 1).svg"
-        val url = MarkdownRenderer.vaultUrl(p)
-        assertEquals(p, MarkdownRenderer.vaultPathOf(url.removePrefix(MarkdownRenderer.VAULT_ORIGIN.dropLast(1))))
-    }
 }

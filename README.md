@@ -56,10 +56,10 @@ app/src/main/java/cz/inknotes/
   canvas/    InkCanvasView (input routing, pan/zoom, eraser, lasso, straight lines), viewport, grid
   model/     pure Kotlin: InkStroke, EditHistory (undo), Lasso, LineAngle
   svg/       SVG writer/reader (outline paths + JSON stroke data in <metadata>)
-  markdown/  relative paths, embed insertion, headings, line endings, renderer (commonmark)
+  markdown/  relative paths, embed insertion, headings, line endings, parser (commonmark)
   vault/     VaultFs (atomic writes), DocumentStore (conflict copies), file names
   sync/      SyncEngine (two-way, pure Kotlin), WebDAV client, Nextcloud login, SyncManager
-  ui/        Compose screens
+  ui/        Compose screens (the note preview is native Compose, no WebView)
 ```
 
 Everything outside `canvas/` and `ui/` is plain Kotlin with JVM unit tests.

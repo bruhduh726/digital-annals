@@ -44,8 +44,8 @@ class NoteEditorState(fs: VaultFs, path: String) {
         private set
     val dirty: Boolean get() = loaded && value.text != savedText
 
-    /** Preview scroll position to restore after returning from a sketch. */
-    var previewScrollY = 0
+    /** Preview scroll position (first visible block, offset) to restore after returning from a sketch. */
+    var previewScroll = 0 to 0
 
     suspend fun load() {
         val text = withContext(Dispatchers.IO) { lock.withLock { file.load() } }
