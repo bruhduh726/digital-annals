@@ -12,6 +12,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import cz.inknotes.live.LiveServer
 import cz.inknotes.ui.AppRoot
 
 class MainActivity : ComponentActivity() {
@@ -23,6 +24,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // PdfBox needs its resources (glyph lists, fonts) before parsing PDFs.
         PDFBoxResourceLoader.init(applicationContext)
+        // PC live viewer over USB (adb forward); not reachable from the network.
+        LiveServer.start(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS

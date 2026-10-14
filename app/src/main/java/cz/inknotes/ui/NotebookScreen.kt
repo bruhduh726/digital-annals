@@ -36,6 +36,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import cz.inknotes.canvas.InkCanvasView
 import cz.inknotes.canvas.PdfPagesBackground
+import cz.inknotes.live.LiveServer
+import cz.inknotes.live.LiveShare
 import cz.inknotes.pdf.NotebookFactory
 import cz.inknotes.sync.SyncManager
 import cz.inknotes.sync.SyncPrefs
@@ -73,8 +75,14 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         val file = fs.localFile(session.path) ?: return toast("PDF must be a local file")
         v.canvasBackground = PdfPagesBackground(file, o.layout) { v.redrawBackground() }
         v.viewport.contentHeight = o.layout.totalHeight
+        // Share with the PC live viewer before loading, so the loaded strokes are shared too.
+        LiveServer.openNotebook(
+            session.path.substringAfterLast('/'), file,
+            o.layout.slots.map { LiveShare.Page(it.width, it.height, it.top) }, o.layout.width,
+        )
         v.loadStrokes(o.strokes)
         scrollToPage?.let { p -> o.layout.slots.getOrNull(p)?.let { v.scrollToDocY(it.top - 8f) } }
+        LiveServer.shareViewport(v)
         currentPage = o.layout.pageAt(v.centerDocY).coerceAtLeast(0)
         session.dirty = false
     }
@@ -161,7 +169,10 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         }
     }
     DisposableEffect(Unit) {
-        onDispose { canvas?.canvasBackground = null }
+        onDispose {
+            canvas?.canvasBackground = null
+            LiveServer.close()
+        }
     }
     BackHandler { close() }
 
@@ -175,8 +186,14 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 InkCanvasView(ctx, pageWidth = o.layout.width, unitsPerMm = NotebookFactory.MM).also { v ->
-                    tools.bind(v) { session.dirty = true }
-                    v.onViewportChanged = { currentPage = (opened?.layout?.pageAt(v.centerDocY) ?: 0).coerceAtLeast(0) }
+                    tools.bind(v) {
+                        session.dirty = true
+                        LiveServer.shareStrokes(v)
+                    }
+                    v.onViewportChanged = {
+                        currentPage = (opened?.layout?.pageAt(v.centerDocY) ?: 0).coerceAtLeast(0)
+                        LiveServer.shareViewport(v)
+                    }
                     canvas = v
                     v.post { show(v, o) }
                 }

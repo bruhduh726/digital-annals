@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InkNotes Live</title>
+<style>
+  :root { --bar: #f6f7f9; --line: #d8dde3; --text: #1f2328; --muted: #59636e; --accent: #1e88e5; --desk: #dadce0; }
+  html, body { margin: 0; height: 100%; overflow: hidden; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; color: var(--text); background: var(--desk); }
+  header { position: fixed; inset: 0 0 auto 0; height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 12px;
+           background: var(--bar); border-bottom: 1px solid var(--line); z-index: 2; }
+  #title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
+  #status { color: var(--muted); white-space: nowrap; }
+  #status::before { content: "●"; margin-right: 6px; color: #bbb; }
+  #status.live::before { color: #2e7d32; }
+  #status.off::before { color: #c62828; }
+  .spacer { flex: 1; }
+  button { font: inherit; border: 1px solid var(--line); background: #fff; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  button:hover { background: #eef3fb; }
+  button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  #zoom { min-width: 48px; text-align: right; color: var(--muted); }
+  #page { color: var(--muted); min-width: 70px; text-align: right; }
+  canvas { position: fixed; top: 44px; left: 0; display: block; cursor: grab; touch-action: none; }
+  canvas.dragging { cursor: grabbing; }
+  #empty { position: fixed; inset: 44px 0 0 0; display: none; align-items: center; justify-content: center; color: var(--muted); font-size: 16px; text-align: center; }
+  kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; background: #fff; font-size: 12px; }
+  #help { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  @media (max-width: 900px) { #help { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <span id="title">InkNotes Live</span>
+  <span id="status">Connecting…</span>
+  <span class="spacer"></span>
+  <span id="help"><kbd>Wheel</kbd> scroll · <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> zoom · drag to pan · <kbd>F</kbd> fit · <kbd>T</kbd> follow</span>
+  <span id="page"></span>
+  <button id="zoomOut" title="Zoom out (-)">−</button>
+  <span id="zoom">100%</span>
+  <button id="zoomIn" title="Zoom in (+)">+</button>
+  <button id="fit" title="Fit page width (F)">Fit width</button>
+  <button id="follow" title="Show what the tablet shows (T)">Follow tablet</button>
+</header>
+<canvas id="c"></canvas>
+<div id="empty">Nothing is open on the tablet.<br>Open a notebook or a sketch in InkNotes.</div>
+<script>
+"use strict";
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+const el = id => document.getElementById(id);
+
+let doc = null;                 // {id, title, kind, pageWidth, pages:[{width,height,top}]}
+let version = 0;
+const strokes = new Map();       // id -> {color, alpha, path, minX, minY, maxX, maxY}
+let contentBottom = 0;           // sketches grow downwards
+const view = { scale: 1, tx: 0, ty: 0 };
+let tablet = null;               // tablet's visible rect in document units
+let follow = false;
+const images = new Map();        // "page:bucket" -> HTMLImageElement
+let dirty = true;
+const dpr = () => window.devicePixelRatio || 1;
+
+// ------------------------------------------------------------------ layout & view
+function resize() {
+  cv.width = Math.round(innerWidth * dpr()); cv.height = Math.round((innerHeight - 44) * dpr());
+  cv.style.width = innerWidth + "px"; cv.style.height = (innerHeight - 44) + "px";
+  dirty = true;
+}
+const W = () => innerWidth, H = () => innerHeight - 44;
+const pageWidth = () => doc ? doc.pageWidth : 1000;
+function fitWidth(keepDocY) {
+  const y = keepDocY ?? toDocY(0);
+  view.scale = (W() - 32) / pageWidth();
+  view.tx = 16; view.ty = -y * view.scale + 8;
+  clamp(); dirty = true;
+}
+const toDocX = x => (x - view.tx) / view.scale, toDocY = y => (y - view.ty) / view.scale;
+function clamp() {
+  const bottom = doc && doc.kind === "notebook" && doc.pages.length ? doc.pages[doc.pages.length - 1].top + doc.pages[doc.pages.length - 1].height : Math.max(contentBottom, 400);
+  view.ty = Math.min(view.ty, H() * 0.5);
+  view.ty = Math.max(view.ty, H() * 0.5 - bottom * view.scale);
+  const cw = pageWidth() * view.scale;
+  view.tx = cw < W() ? Math.min(Math.max(view.tx, 0), W() - cw) : Math.min(Math.max(view.tx, W() - cw), 0);
+}
+function zoomAt(f, x, y) {
+  const s = Math.min(Math.max(view.scale * f, 0.05), 40);
+  const k = s / view.scale;
+  view.tx = x - (x - view.tx) * k; view.ty = y - (y - view.ty) * k; view.scale = s;
+  clamp(); dirty = true;
+}
+function showTabletRect() {
+  if (!tablet) return;
+  const s = Math.min(W() / tablet.width, H() / tablet.height) * 0.96;
+  view.scale = s;
+  view.tx = (W() - tablet.width * s) / 2 - tablet.x * s;
+  view.ty = (H() - tablet.height * s) / 2 - tablet.y * s;
+  dirty = true;
+}
+function setFollow(on) {
+  follow = on; el("follow").classList.toggle("on", on);
+  if (on) showTabletRect();
+}
+
+// ------------------------------------------------------------------ drawing
+function pageImage(i, page) {
+  const needed = page.width * view.scale * dpr();
+  const bucket = needed <= 900 ? 800 : needed <= 1800 ? 1600 : 3200;
+  const key = i + ":" + bucket;
+  let img = images.get(key);
+  if (!img) {
+    img = new Image();
+    img.onload = () => { dirty = true; };
+    img.src = `/api/page?doc=${doc.id}&i=${i}&w=${bucket}`;
+    images.set(key, img);
+  }
+  if (img.complete && img.naturalWidth) return img;
+  // While the sharper image loads, use any smaller one already there.
+  for (const b of [3200, 1600, 800]) {
+    const other = images.get(i + ":" + b);
+    if (other && other.complete && other.naturalWidth) return other;
+  }
+  return null;
+}
+
+function draw() {
+  dirty = false;
+  const r = dpr();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--desk");
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  if (!doc) return;
+  ctx.setTransform(r * view.scale, 0, 0, r * view.scale, r * view.tx, r * view.ty);
+  const top = toDocY(0), bottom = toDocY(H()), left = toDocX(0), right = toDocX(W());
+  if (doc.kind === "notebook") {
+    doc.pages.forEach((p, i) => {
+      if (p.top > bottom || p.top + p.height < top) return;
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, p.top, p.width, p.height);
+      const img = pageImage(i, p);
+      if (img) ctx.drawImage(img, 0, p.top, p.width, p.height);
+    });
+  } else {
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, doc.pageWidth, Math.max(contentBottom + 200, bottom));
+  }
+  for (const s of strokes.values()) {
+    if (s.maxY < top || s.minY > bottom || s.maxX < left || s.minX > right) continue;
+    ctx.globalAlpha = s.alpha;
+    ctx.fillStyle = s.color;
+    ctx.fill(s.path, "nonzero");
+  }
+  ctx.globalAlpha = 1;
+  if (tablet && !follow) {
+    ctx.setLineDash([8 / view.scale, 6 / view.scale]);
+    ctx.lineWidth = 2 / view.scale;
+    ctx.strokeStyle = "rgba(30,136,229,.9)";
+    ctx.strokeRect(tablet.x, tablet.y, tablet.width, tablet.height);
+    ctx.setLineDash([]);
+  }
+  el("zoom").textContent = Math.round(view.scale / ((W() - 32) / pageWidth()) * 100) + "%";
+  if (doc.kind === "notebook" && doc.pages.length) {
+    const mid = toDocY(H() / 2);
+    let n = doc.pages.findIndex(p => mid < p.top + p.height + 7);
+    if (n < 0) n = doc.pages.length - 1;
+    el("page").textContent = `page ${n + 1} / ${doc.pages.length}`;
+  } else el("page").textContent = "";
+}
+(function frame() { if (dirty) draw(); requestAnimationFrame(frame); })();
+
+// ------------------------------------------------------------------ data
+function addStroke(s) {
+  const path = new Path2D();
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const poly of s.polys) {
+    for (let i = 0; i + 1 < poly.length; i += 2) {
+      const x = poly[i], y = poly[i + 1];
+      if (i === 0) path.moveTo(x, y); else path.lineTo(x, y);
+      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    path.closePath();
+  }
+  strokes.set(s.id, { color: s.color, alpha: s.alpha, path, minX, minY, maxX, maxY });
+  if (maxY > contentBottom) contentBottom = maxY;
+}
+
+function setStatus(text, cls) { const s = el("status"); s.textContent = text; s.className = cls || ""; }
+
+async function getJson(url) {
+  const r = await fetch(url, { cache: "no-store" });
+  if (r.status === 410) return { gone: true };
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+async function loadDoc() {
+  const { doc: d } = await getJson("/api/doc");
+  const changed = !doc || !d || d.id !== doc.id;
+  const sameFile = doc && d && d.title === doc.title;
+  doc = d; version = 0;
+  if (changed) { strokes.clear(); contentBottom = 0; images.clear(); }
+  el("empty").style.display = doc ? "none" : "flex";
+  el("title").textContent = doc ? doc.title : "InkNotes Live";
+  document.title = doc ? doc.title + " · InkNotes Live" : "InkNotes Live";
+  // Keep the reader's position when the same file is reopened (e.g. after adding a page).
+  if (doc && changed && !sameFile) fitWidth(0);
+  dirty = true;
+}
+
+async function changesLoop() {
+  for (;;) {
+    try {
+      if (!doc) { await loadDoc(); if (!doc) { setStatus("Waiting for a document", "live"); await sleep(1500); continue; } }
+      setStatus("Live", "live");
+      const ch = await getJson(`/api/changes?doc=${doc.id}&since=${version}`);
+      if (ch.gone) { await loadDoc(); continue; }
+      if (ch.reset) { strokes.clear(); contentBottom = 0; }
+      for (const id of ch.removed) strokes.delete(id);
+      for (const s of ch.added) addStroke(s);
+      version = ch.version;
+      if (ch.added.length || ch.removed.length || ch.reset) dirty = true;
+    } catch (e) {
+      setStatus("Tablet not connected — run tools\\live-viewer.bat", "off");
+      doc = null;
+      await sleep(2000);
+    }
+  }
+}
+
+async function viewportLoop() {
+  for (;;) {
+    try {
+      const v = await getJson("/api/viewport");
+      if (v && doc && v.docId === doc.id) {
+        const moved = !tablet || v.x !== tablet.x || v.y !== tablet.y || v.width !== tablet.width;
+        tablet = v;
+        if (moved) { if (follow) showTabletRect(); dirty = true; }
+      }
+    } catch (e) { /* the changes loop reports connection problems */ }
+    await sleep(follow ? 250 : 700);
+  }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ------------------------------------------------------------------ input
+let drag = null;
+cv.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY }; cv.setPointerCapture(e.pointerId); cv.classList.add("dragging"); });
+cv.addEventListener("pointermove", e => {
+  if (!drag) return;
+  view.tx += e.clientX - drag.x; view.ty += e.clientY - drag.y;
+  drag = { x: e.clientX, y: e.clientY };
+  if (follow) setFollow(false);
+  clamp(); dirty = true;
+});
+const endDrag = () => { drag = null; cv.classList.remove("dragging"); };
+cv.addEventListener("pointerup", endDrag); cv.addEventListener("pointercancel", endDrag);
+cv.addEventListener("wheel", e => {
+  e.preventDefault();
+  if (follow) setFollow(false);
+  if (e.ctrlKey) zoomAt(Math.exp(-e.deltaY * 0.0025), e.clientX, e.clientY - 44);   // also touchpad pinch
+  else { view.tx -= e.deltaX; view.ty -= e.deltaY; clamp(); dirty = true; }
+}, { passive: false });
+addEventListener("keydown", e => {
+  if (e.key === "f" || e.key === "F") { setFollow(false); fitWidth(); }
+  else if (e.key === "t" || e.key === "T") setFollow(!follow);
+  else if (e.key === "+" || e.key === "=") zoomAt(1.25, W() / 2, H() / 2);
+  else if (e.key === "-") zoomAt(0.8, W() / 2, H() / 2);
+  else if (e.key === "PageDown" || e.key === " ") { view.ty -= H() * 0.9; clamp(); dirty = true; }
+  else if (e.key === "PageUp") { view.ty += H() * 0.9; clamp(); dirty = true; }
+  else if (e.key === "Home") { view.ty = 8; clamp(); dirty = true; }
+  else if (e.key === "End") { view.ty = -1e9; clamp(); dirty = true; }
+  else return;
+  e.preventDefault();
+});
+el("zoomIn").onclick = () => zoomAt(1.25, W() / 2, H() / 2);
+el("zoomOut").onclick = () => zoomAt(0.8, W() / 2, H() / 2);
+el("fit").onclick = () => { setFollow(false); fitWidth(); };
+el("follow").onclick = () => setFollow(!follow);
+addEventListener("resize", () => { resize(); clamp(); });
+
+resize();
+changesLoop();
+viewportLoop();
+</script>
+</body>
+</html>

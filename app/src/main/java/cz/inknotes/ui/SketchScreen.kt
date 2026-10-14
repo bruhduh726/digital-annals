@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +17,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import cz.inknotes.canvas.InkCanvasView
+import cz.inknotes.live.LiveServer
 import cz.inknotes.sync.SyncManager
 import cz.inknotes.sync.SyncPrefs
 import cz.inknotes.vault.DocumentStore
@@ -88,7 +90,9 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
         if (loaded) return@LaunchedEffect
         val result = withContext(Dispatchers.IO) { runCatching { session.lock.withLock { session.load() } } }
         result.onSuccess {
+            LiveServer.openSketch(session.path?.substringAfterLast('/') ?: "New sketch", InkCanvasView.SKETCH_PAGE_WIDTH)
             v.loadStrokes(it.strokes)
+            LiveServer.shareViewport(v)
             if (session.path != null) background = it.background
             session.dirty = false
             loaded = true
@@ -115,6 +119,7 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
             }
         }
     }
+    DisposableEffect(Unit) { onDispose { LiveServer.close() } }
     BackHandler { close() }
 
     Box(Modifier.fillMaxSize()) {
@@ -122,7 +127,11 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 InkCanvasView(ctx).also { v ->
-                    tools.bind(v) { if (loaded) session.dirty = true }
+                    tools.bind(v) {
+                        if (loaded) session.dirty = true
+                        LiveServer.shareStrokes(v)
+                    }
+                    v.onViewportChanged = { LiveServer.shareViewport(v) }
                     canvas = v
                 }
             },
