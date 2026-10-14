@@ -35,6 +35,8 @@ class FileVaultFs(root: File) : VaultFs {
         }
     }
 
+    override fun localFile(path: String): File = resolve(path)
+
     override fun stat(path: String): FileStamp? {
         val f = resolve(path)
         return if (f.isFile) FileStamp(f.lastModified(), f.length()) else null

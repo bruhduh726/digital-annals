@@ -12,38 +12,45 @@ class DocumentStore(
 ) {
     sealed interface SaveResult {
         val path: String
-        val stamp: FileStamp
+        val version: FileVersion
 
-        data class Saved(override val path: String, override val stamp: FileStamp) : SaveResult
+        data class Saved(override val path: String, override val version: FileVersion) : SaveResult
 
         /** The original changed externally; our version went to [path] instead of [originalPath]. */
         data class SavedAsConflict(
             override val path: String,
-            override val stamp: FileStamp,
+            override val version: FileVersion,
             val originalPath: String,
         ) : SaveResult
     }
 
     /**
-     * @param expected the stamp when the document was opened or last saved; null for a new file.
+     * @param expected the version when the document was opened or last saved; null for a new file.
      */
-    fun save(path: String, expected: FileStamp?, bytes: ByteArray): SaveResult {
-        val current = fs.stat(path)
+    fun save(path: String, expected: FileVersion?, bytes: ByteArray): SaveResult {
         val changedElsewhere = when {
-            current == null -> false // new, or deleted elsewhere: writing it back loses nothing
+            !fs.exists(path) -> false // new, or deleted elsewhere: writing it back loses nothing
             expected == null -> true // a new document whose name appeared meanwhile
-            else -> current != expected
+            else -> !matches(path, expected)
         }
         return if (changedElsewhere) {
             val conflict = FileNames.unique(FileNames.conflictPath(path, now())) { fs.exists(it) }
             fs.writeAtomic(conflict, bytes)
-            SaveResult.SavedAsConflict(conflict, fs.stat(conflict)!!, path)
+            SaveResult.SavedAsConflict(conflict, FileVersion.of(fs.stat(conflict)!!, bytes), path)
         } else {
             fs.writeAtomic(path, bytes)
-            SaveResult.Saved(path, fs.stat(path)!!)
+            SaveResult.Saved(path, FileVersion.of(fs.stat(path)!!, bytes))
         }
     }
 
-    /** True if the file differs from [expected] (changed or deleted elsewhere). */
-    fun changedSince(path: String, expected: FileStamp?): Boolean = fs.stat(path) != expected
+    /** True if the file's content differs from [expected] (changed or deleted elsewhere). */
+    fun changedSince(path: String, expected: FileVersion?): Boolean =
+        if (expected == null) fs.exists(path) else !matches(path, expected)
+
+    /** Same stamp, or (stamp reset by the system) same content. */
+    private fun matches(path: String, expected: FileVersion): Boolean {
+        val current = fs.stat(path) ?: return false
+        if (current == expected.stamp) return true
+        return FileVersion.sha256(fs.readBytes(path)) == expected.sha256
+    }
 }

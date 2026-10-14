@@ -1,7 +1,7 @@
 package cz.inknotes.markdown
 
 import cz.inknotes.vault.DocumentStore
-import cz.inknotes.vault.FileStamp
+import cz.inknotes.vault.FileVersion
 import cz.inknotes.vault.VaultFs
 
 /**
@@ -11,7 +11,7 @@ import cz.inknotes.vault.VaultFs
 class NoteFile(private val fs: VaultFs, path: String) {
     var path: String = path
         private set
-    var stamp: FileStamp? = null
+    var version: FileVersion? = null
         private set
     private var format = TextCodec.Format()
     private val store = DocumentStore(fs)
@@ -22,19 +22,20 @@ class NoteFile(private val fs: VaultFs, path: String) {
 
     fun load(): String {
         val stampBefore = fs.stat(path)
-        val (text, fmt) = TextCodec.decode(fs.readBytes(path))
-        stamp = stampBefore
+        val bytes = fs.readBytes(path)
+        val (text, fmt) = TextCodec.decode(bytes)
+        version = stampBefore?.let { FileVersion.of(it, bytes) }
         format = fmt
         savedText = text
         return text
     }
 
-    fun changedExternally(): Boolean = fs.stat(path) != stamp
+    fun changedExternally(): Boolean = store.changedSince(path, version)
 
     fun save(text: String): DocumentStore.SaveResult {
-        val result = store.save(path, stamp, TextCodec.encode(text, format))
+        val result = store.save(path, version, TextCodec.encode(text, format))
         path = result.path
-        stamp = result.stamp
+        version = result.version
         savedText = text
         return result
     }

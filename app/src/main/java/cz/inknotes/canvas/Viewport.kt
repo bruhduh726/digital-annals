@@ -1,6 +1,7 @@
 package cz.inknotes.canvas
 
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Pan/zoom state mapping document coordinates to view pixels:
@@ -15,6 +16,13 @@ class Viewport(val pageWidth: Float) {
         private set
     var ty = 0f
         private set
+
+    /** Height of the content (e.g. stacked PDF pages); scrolling stops with its end mid-view. */
+    var contentHeight = Float.POSITIVE_INFINITY
+        set(value) {
+            field = value
+            clamp()
+        }
 
     private var viewWidth = 0f
     private var viewHeight = 0f
@@ -84,6 +92,7 @@ class Viewport(val pageWidth: Float) {
         else tx.coerceIn(viewWidth - contentWidth, 0f)
         // The top edge of the page may not move below the middle of the view.
         ty = ty.coerceAtMost(max(0f, viewHeight * 0.5f))
+        if (contentHeight.isFinite()) ty = ty.coerceAtLeast(min(0f, viewHeight * 0.5f - contentHeight * scale))
     }
 
     companion object {

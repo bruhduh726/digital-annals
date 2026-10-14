@@ -12,15 +12,18 @@ ordinary files in one vault folder, synced two-way with Nextcloud by the app its
 | M2 Canvas (pan/zoom, lock, fit width, grid, straight lines + angle), lasso select/move/copy/restyle | done |
 | M3 Vault + SVG sketches (atomic writes, conflict copies, gallery) | done |
 | S1 Built-in Nextcloud sync (WebDAV, Login Flow v2) | done |
-| M4 Markdown notes (browser, editor, preview, insert sketch at cursor) | in testing |
+| M4 Markdown notes (browser, editor, preview, insert sketch at cursor) | done |
 | P0 PDF spike (PdfBox-Android + PdfRenderer, see docs/P0-pdf-spike.md) | done |
-| M6 handwritten PDF notebooks → M5 PDF annotation → M7 polish | planned |
+| M6 Handwritten notebooks (PDF, dot/line/grid paper, add/delete pages) | in testing |
+| M5 PDF annotation → M7 polish | planned |
 
 ## Using it
 
 - **Pen**: lower side button = eraser, upper side button = lasso select. Hold the pen still at the
   end of a stroke to snap it to a straight line.
 - **Fingers**: pan, pinch zoom, double-tap to fit the page width; the padlock disables them.
+- **Notebooks**: New note → Handwritten creates a PDF (dots, lines, grid or blank). Ink is stored as
+  standard PDF annotations, so it shows in any PDF reader; pages are added and deleted from the page bar.
 - **Sync**: Settings → Nextcloud sync. Choose the server folder that mirrors the vault and which
   vault folders to sync. Syncs after each save and when the app opens; nothing is ever overwritten
   (both versions are kept as `name (conflict …).ext`).

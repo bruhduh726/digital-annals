@@ -11,6 +11,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import cz.inknotes.ui.AppRoot
 
 class MainActivity : ComponentActivity() {
@@ -20,6 +21,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // PdfBox needs its resources (glyph lists, fonts) before parsing PDFs.
+        PDFBoxResourceLoader.init(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS

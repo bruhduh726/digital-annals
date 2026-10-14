@@ -76,7 +76,7 @@ class VaultTest {
         val store = DocumentStore(fs) { time }
         val first = store.save("ink/a.svg", null, "v1".toByteArray())
         assertTrue(first is DocumentStore.SaveResult.Saved)
-        val second = store.save("ink/a.svg", first.stamp, "v2".toByteArray())
+        val second = store.save("ink/a.svg", first.version, "v2".toByteArray())
         assertTrue(second is DocumentStore.SaveResult.Saved)
         assertEquals("v2", String(fs.readBytes("ink/a.svg")))
     }
@@ -85,17 +85,28 @@ class VaultTest {
     fun externalChangeDivertsSaveToConflictCopy() {
         val (root, fs) = vault()
         val store = DocumentStore(fs) { time }
-        val opened = store.save("ink/a.svg", null, "mine".toByteArray()).stamp
+        val opened = store.save("ink/a.svg", null, "mine".toByteArray()).version
         // Sync brings a different version (different size and mtime).
         val f = File(root, "ink/a.svg")
         f.writeText("theirs, longer")
-        f.setLastModified(opened.mtime + 5000)
+        f.setLastModified(opened.stamp.mtime + 5000)
 
         val result = store.save("ink/a.svg", opened, "mine v2".toByteArray())
         assertTrue(result is DocumentStore.SaveResult.SavedAsConflict)
         assertEquals("ink/a (conflict 20261014-130501).svg", result.path)
         assertEquals("theirs, longer", f.readText())
         assertEquals("mine v2", String(fs.readBytes(result.path)))
+    }
+
+    @Test
+    fun modifiedTimeResetBySystemIsNotAConflict() {
+        val (root, fs) = vault()
+        val store = DocumentStore(fs) { time }
+        val saved = store.save("n.pdf", null, "v1".toByteArray()).version
+        // Android's media database resets the mtime after the rename; the content is the same.
+        File(root, "n.pdf").setLastModified(saved.stamp.mtime - 60_000)
+        assertFalse(store.changedSince("n.pdf", saved))
+        assertTrue(store.save("n.pdf", saved, "v2".toByteArray()) is DocumentStore.SaveResult.Saved)
     }
 
     @Test
@@ -111,9 +122,9 @@ class VaultTest {
     fun deletedElsewhereIsWrittenBack() {
         val (_, fs) = vault()
         val store = DocumentStore(fs) { time }
-        val stamp = store.save("a.svg", null, "v1".toByteArray()).stamp
+        val version = store.save("a.svg", null, "v1".toByteArray()).version
         fs.delete("a.svg")
-        assertTrue(store.save("a.svg", stamp, "v2".toByteArray()) is DocumentStore.SaveResult.Saved)
+        assertTrue(store.save("a.svg", version, "v2".toByteArray()) is DocumentStore.SaveResult.Saved)
     }
 
     @Test

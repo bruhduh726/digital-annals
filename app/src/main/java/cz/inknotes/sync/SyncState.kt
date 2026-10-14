@@ -1,6 +1,7 @@
 package cz.inknotes.sync
 
 import cz.inknotes.vault.FileStamp
+import cz.inknotes.vault.FileVersion
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -9,11 +10,17 @@ import java.nio.file.StandardCopyOption
 
 /** What a file looked like on both sides after it was last synced. */
 @Serializable
-data class SyncedFile(val mtime: Long, val size: Long, val etag: String) {
+data class SyncedFile(
+    val mtime: Long,
+    val size: Long,
+    val etag: String,
+    /** SHA-256 of the content, to tell a real local edit from a reset modified time. */
+    val hash: String? = null,
+) {
     val localStamp: FileStamp get() = FileStamp(mtime, size)
 
     companion object {
-        fun of(stamp: FileStamp, etag: String) = SyncedFile(stamp.mtime, stamp.size, etag)
+        fun of(stamp: FileStamp, etag: String, bytes: ByteArray) = SyncedFile(stamp.mtime, stamp.size, etag, FileVersion.sha256(bytes))
     }
 }
 

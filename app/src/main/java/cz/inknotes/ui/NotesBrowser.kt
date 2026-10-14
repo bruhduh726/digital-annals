@@ -4,12 +4,14 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -17,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Notes
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -26,6 +29,10 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import cz.inknotes.markdown.NoteFile
+import cz.inknotes.pdf.NotebookFactory
 import cz.inknotes.sync.SyncEngine
 import cz.inknotes.sync.SyncManager
 import cz.inknotes.sync.SyncPrefs
@@ -94,12 +102,12 @@ fun NotesBrowser(
     LaunchedEffect(dir, reload) {
         entries = withContext(Dispatchers.IO) {
             runCatching { fs.list(dir) }.getOrElse { emptyList() }
-                .filter { !SyncEngine.isIgnored(it.path) && (it.isDirectory || it.name.endsWith(".md", ignoreCase = true)) }
+                .filter { !SyncEngine.isIgnored(it.path) && (it.isDirectory || isNoteFile(it.name)) }
                 .sortedWith(compareBy<VaultEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
         }
     }
     LaunchedEffect(searching, reload) {
-        if (searching) allNotes = withContext(Dispatchers.IO) { listNotes(fs) }
+        if (searching) allNotes = withContext(Dispatchers.IO) { listNotes(fs, includePdf = true) }
     }
     BackHandler(enabled = searching || dir.isNotEmpty()) {
         if (searching) { searching = false; query = "" } else onDirChange(dir.substringBeforeLast('/', ""))
@@ -153,17 +161,17 @@ fun NotesBrowser(
                 val q = query.trim()
                 val hits = allNotes.orEmpty().filter { q.isNotEmpty() && it.name.contains(q, ignoreCase = true) }.take(200)
                 items(hits, key = { "s:" + it.path }) { e ->
-                    EntryRow(Icons.AutoMirrored.Filled.Notes, e.name.removeSuffix(".md"), e.path.substringBeforeLast('/', "").ifEmpty { "vault" } + " · " + relativeTime(e.stamp.mtime), FileNames.isConflictCopy(e.name), onClick = { onOpenNote(e.path) })
+                    EntryRow(noteIcon(e.name), displayName(e.name), e.path.substringBeforeLast('/', "").ifEmpty { "vault" } + " · " + relativeTime(e.stamp.mtime), FileNames.isConflictCopy(e.name), onClick = { onOpenNote(e.path) })
                 }
                 if (q.isNotEmpty() && allNotes != null && hits.isEmpty()) item { Hint("No notes named like \"$q\"") }
                 return@LazyColumn
             }
             if (dir.isEmpty()) {
-                val recent = prefs.recentNotes.take(5)
+                val recent = prefs.recentNotes.filter { runCatching { fs.exists(it) }.getOrDefault(false) }.take(5)
                 if (recent.isNotEmpty()) {
                     item { SectionLabel("Recent") }
                     items(recent, key = { "r:$it" }) { p ->
-                        EntryRow(Icons.Default.History, p.substringAfterLast('/').removeSuffix(".md"), p.substringBeforeLast('/', "").ifEmpty { "vault" }, false, onClick = { onOpenNote(p) })
+                        EntryRow(Icons.Default.History, displayName(p.substringAfterLast('/')), p.substringBeforeLast('/', "").ifEmpty { "vault" }, false, onClick = { onOpenNote(p) })
                     }
                     item { HorizontalDivider(Modifier.padding(vertical = 4.dp)) }
                 }
@@ -172,8 +180,8 @@ fun NotesBrowser(
             items(list, key = { it.path }) { e ->
                 Box {
                     EntryRow(
-                        icon = if (e.isDirectory) Icons.Default.Folder else Icons.AutoMirrored.Filled.Notes,
-                        title = if (e.isDirectory) e.name else e.name.removeSuffix(".md"),
+                        icon = if (e.isDirectory) Icons.Default.Folder else noteIcon(e.name),
+                        title = if (e.isDirectory) e.name else displayName(e.name),
                         subtitle = if (e.isDirectory) null else relativeTime(e.stamp.mtime),
                         conflict = FileNames.isConflictCopy(e.name),
                         onClick = { if (e.isDirectory) onDirChange(e.path) else onOpenNote(e.path) },
@@ -189,24 +197,31 @@ fun NotesBrowser(
         }
     }
 
-    creating?.let { isNote ->
-        NewNameDialog(
-            title = if (isNote) "New note" else "New folder",
-            extension = if (isNote) ".md" else "",
-            onDismiss = { creating = null },
-        ) { name ->
+    when (creating) {
+        false -> NewNameDialog(title = "New folder", extension = "", onDismiss = { creating = null }) { name ->
             val path = if (dir.isEmpty()) name else "$dir/$name"
-            val result = runCatching { if (isNote) NoteFile.create(fs, path) else fs.mkdirs(path) }
             creating = null
-            result.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
-                .onSuccess {
-                    if (isNote) { syncChanged(path); onOpenNote(path) } else onDirChange(path)
-                }
+            runCatching { fs.mkdirs(path) }
+                .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
+                .onSuccess { onDirChange(path) }
         }
+        true -> NewNoteDialog(onDismiss = { creating = null }) { name, notebook ->
+            val path = if (dir.isEmpty()) name else "$dir/$name"
+            creating = null
+            runCatching {
+                if (notebook == null) NoteFile.create(fs, path)
+                else {
+                    require(!fs.exists(path)) { "${name} already exists" }
+                    fs.writeAtomic(path, NotebookFactory.create(notebook))
+                }
+            }.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
+                .onSuccess { syncChanged(path); onOpenNote(path) }
+        }
+        null -> Unit
     }
     renaming?.let { e ->
         RenameDialog(
-            e.name, if (e.isDirectory) "" else ".md",
+            e.name, if (e.isDirectory) "" else "." + e.name.substringAfterLast('.'),
             if (e.isDirectory) "Notes inside move with it; links to them from other notes keep the old path." else "Links from other notes keep pointing to the old name.",
             onDismiss = { renaming = null },
         ) { newName ->
@@ -295,6 +310,67 @@ private fun NewNameDialog(title: String, extension: String, onDismiss: () -> Uni
         },
         confirmButton = {
             TextButton(enabled = base.isNotBlank() && problem == null, onClick = { onCreate(base.trim() + extension) }) { Text("Create") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/** Files the notes browser shows and opens: Markdown notes and PDFs (notebooks or documents). */
+fun isNoteFile(name: String) = name.endsWith(".md", ignoreCase = true) || name.endsWith(".pdf", ignoreCase = true)
+
+fun isPdf(name: String) = name.endsWith(".pdf", ignoreCase = true)
+
+private fun displayName(name: String) = if (isPdf(name)) name.removeSuffix(".pdf").removeSuffix(".PDF") else name.removeSuffix(".md")
+
+private fun noteIcon(name: String): ImageVector = if (isPdf(name)) Icons.AutoMirrored.Filled.MenuBook else Icons.AutoMirrored.Filled.Notes
+
+/** Markdown note or handwritten notebook (a PDF with a dot, line or square grid). */
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun NewNoteDialog(onDismiss: () -> Unit, onCreate: (name: String, notebook: NotebookFactory.Spec?) -> Unit) {
+    var base by remember { mutableStateOf("") }
+    var notebook by remember { mutableStateOf(false) }
+    var style by remember { mutableStateOf(NotebookFactory.Style.DOTS) }
+    var spacing by remember { mutableStateOf(5f) }
+    val problem = if (base.isBlank()) null else FileNames.windowsProblem(base.trim())
+    val extension = if (notebook) ".pdf" else ".md"
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New note") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SingleChoiceSegmentedButtonRow {
+                    SegmentedButton(selected = !notebook, onClick = { notebook = false }, shape = SegmentedButtonDefaults.itemShape(0, 2)) { Text("Markdown") }
+                    SegmentedButton(selected = notebook, onClick = { notebook = true }, shape = SegmentedButtonDefaults.itemShape(1, 2)) { Text("Handwritten") }
+                }
+                OutlinedTextField(
+                    value = base, onValueChange = { base = it }, singleLine = true, label = { Text("Name") },
+                    suffix = { Text(extension) }, isError = problem != null, supportingText = { problem?.let { Text(it) } },
+                )
+                if (notebook) {
+                    Text("Paper", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NotebookFactory.Style.entries.forEach { s ->
+                            FilterChip(selected = style == s, onClick = { style = s }, label = { Text(s.name.lowercase().replaceFirstChar { it.uppercase() }) })
+                        }
+                    }
+                    Text("Spacing", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(3f, 5f, 7f, 10f).forEach { mm ->
+                            FilterChip(
+                                selected = spacing == mm, enabled = style != NotebookFactory.Style.BLANK,
+                                onClick = { spacing = mm }, label = { Text("${mm.toInt()} mm") },
+                            )
+                        }
+                    }
+                    Text("A4 portrait. Add pages while writing.", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = base.isNotBlank() && problem == null, onClick = {
+                onCreate(base.trim() + extension, if (notebook) NotebookFactory.Spec(pages = 1, style = style, spacingMm = spacing) else null)
+            }) { Text("Create") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

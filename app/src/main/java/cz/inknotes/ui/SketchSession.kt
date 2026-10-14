@@ -10,13 +10,13 @@ import cz.inknotes.svg.SvgReader
 import cz.inknotes.svg.SvgWriter
 import cz.inknotes.vault.DocumentStore
 import cz.inknotes.vault.FileNames
-import cz.inknotes.vault.FileStamp
+import cz.inknotes.vault.FileVersion
 import cz.inknotes.vault.VaultFs
 import java.time.LocalDateTime
 import kotlinx.coroutines.sync.Mutex
 
 /**
- * One sketch being edited: where it lives, the file stamp when it was opened (to detect sync
+ * One sketch being edited: where it lives, the file version when it was opened (to detect sync
  * changes), and load/save. Call from a background thread; saves must not run concurrently.
  */
 class SketchSession(
@@ -27,7 +27,7 @@ class SketchSession(
 ) {
     var path: String? = path
         private set
-    var stamp: FileStamp? = null
+    var version: FileVersion? = null
         private set
 
     /** Unsaved local edits. Set on the main thread, read by saves. */
@@ -46,17 +46,18 @@ class SketchSession(
     fun load(): Loaded {
         val p = path ?: return Loaded(emptyList(), PageBackground())
         val stampBefore = fs.stat(p)
-        val text = String(fs.readBytes(p), Charsets.UTF_8)
+        val bytes = fs.readBytes(p)
+        val text = String(bytes, Charsets.UTF_8)
         val data = SvgReader.read(text)
             ?: throw NotEditableException("${p.substringAfterLast('/')} was not made by InkNotes and has no editable strokes.")
-        stamp = stampBefore
+        version = stampBefore?.let { FileVersion.of(it, bytes) }
         return Loaded(data.strokes.map(InkConvert::fromModel), backgroundOf(data))
     }
 
     /** True if the file changed or vanished since it was opened or saved here. */
     fun changedExternally(): Boolean {
         val p = path ?: return false
-        return store.changedSince(p, stamp)
+        return store.changedSince(p, version)
     }
 
     /** Returns null when there was nothing to save (a new, empty sketch). */
@@ -69,10 +70,10 @@ class SketchSession(
             strokes = strokes.map(InkConvert::toModel),
         )
         val svg = SvgWriter.write(data, strokes.map(InkConvert::outlines), options)
-        val result = store.save(target, stamp, svg.toByteArray(Charsets.UTF_8))
+        val result = store.save(target, version, svg.toByteArray(Charsets.UTF_8))
         // After a conflict, keep editing the conflict copy so the synced version stays untouched.
         path = result.path
-        stamp = result.stamp
+        version = result.version
         return result
     }
 

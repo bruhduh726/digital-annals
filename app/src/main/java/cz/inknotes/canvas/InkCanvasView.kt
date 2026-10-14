@@ -58,7 +58,13 @@ import kotlin.math.hypot
  * Strokes are stored in document units ([Viewport]); view pixels never reach the model.
  */
 @SuppressLint("ViewConstructor")
-class InkCanvasView(context: Context) : FrameLayout(context) {
+class InkCanvasView(
+    context: Context,
+    /** Page width in document units: 1000 for sketches, PDF points for notebooks. */
+    pageWidth: Float = SKETCH_PAGE_WIDTH,
+    /** Document units per millimetre (for grid spacing and pen sizes). */
+    val unitsPerMm: Float = SKETCH_PAGE_WIDTH / SKETCH_PAGE_WIDTH_MM,
+) : FrameLayout(context) {
 
     enum class Tool { PEN, LINE, ERASER, SELECT }
 
@@ -95,8 +101,21 @@ class InkCanvasView(context: Context) : FrameLayout(context) {
     var onSelectionChanged: ((Int) -> Unit)? = null
 
     val history = EditHistory<Stroke>()
-    val viewport = Viewport(SKETCH_PAGE_WIDTH)
-    val unitsPerMm = SKETCH_PAGE_WIDTH / SKETCH_PAGE_WIDTH_MM
+    val viewport = Viewport(pageWidth)
+
+    /** Pen sizes are chosen in sketch units; multiply by this to get this canvas's units. */
+    val penUnitScale: Float get() = unitsPerMm / (SKETCH_PAGE_WIDTH / SKETCH_PAGE_WIDTH_MM)
+
+    /** Draws what is under the strokes; null = the sketch page with [pageBackground]. */
+    var canvasBackground: CanvasBackground? = null
+        set(value) {
+            field?.release()
+            field = value
+            committed.invalidate()
+        }
+
+    /** Called after every pan or zoom (e.g. to update a page indicator). */
+    var onViewportChanged: (() -> Unit)? = null
 
     private val renderer = CanvasStrokeRenderer.create()
     private val brushFamily = StockBrushes.pressurePen()
@@ -217,6 +236,26 @@ class InkCanvasView(context: Context) : FrameLayout(context) {
         history.clear()
     }
 
+    /** Removes (undoably) the strokes whose bounds are centred within document y in [y0, y1]. */
+    fun clearRange(y0: Float, y1: Float) {
+        if (mode != Mode.NONE) return
+        clearSelection()
+        val inside = history.items.filter { s -> boundsOf(s)?.let { (it.yMin + it.yMax) / 2 in y0..y1 } == true }
+        if (inside.isNotEmpty()) history.remove(inside)
+    }
+
+    /** Redraws the background layer, e.g. when a page bitmap finished rendering. */
+    fun redrawBackground() = committed.invalidate()
+
+    /** Document y at the vertical centre of the view. */
+    val centerDocY: Float get() = viewport.toDocY(height / 2f)
+
+    /** Scrolls so document y [docY] is at the top of the view (keeps the zoom). */
+    fun scrollToDocY(docY: Float) {
+        viewport.panBy(0f, -viewport.toViewY(docY))
+        onViewportChanged()
+    }
+
     /** Replaces all strokes (e.g. after opening a file); clears undo history. */
     fun loadStrokes(strokes: List<Stroke>) {
         clearSelection()
@@ -300,6 +339,7 @@ class InkCanvasView(context: Context) : FrameLayout(context) {
         docToView.setValues(matrixValues)
         docToView.invert(viewToDoc)
         invalidateLayers()
+        onViewportChanged?.invoke()
     }
 
     private fun invalidateLayers() {
@@ -700,7 +740,8 @@ class InkCanvasView(context: Context) : FrameLayout(context) {
     /** Background and committed strokes. Invalidated only when they change. */
     private inner class CommittedLayer(context: Context) : View(context) {
         override fun onDraw(canvas: Canvas) {
-            backgroundRenderer.draw(canvas, viewport, pageBackground, unitsPerMm, width.toFloat(), height.toFloat())
+            canvasBackground?.draw(canvas, viewport, width.toFloat(), height.toFloat())
+                ?: backgroundRenderer.draw(canvas, viewport, pageBackground, unitsPerMm, width.toFloat(), height.toFloat())
             canvas.save()
             canvas.concat(docToView)
             for (stroke in history.items) {

@@ -165,6 +165,19 @@ class SyncEngineTest {
     }
 
     @Test
+    fun resetModifiedTimeIsNotALocalEdit() {
+        writeLocal("a.pdf", "v1")
+        engine().sync(all)
+        // Same content, different mtime (as Android does after renames), and an edit on the server.
+        File(root, "a.pdf").setLastModified(File(root, "a.pdf").lastModified() - 60_000)
+        remote.put("a.pdf", "edited on the PC")
+        val r = engine().sync(all)
+        assertEquals(listOf("a.pdf"), r.downloaded)
+        assertEquals(0, r.conflicts.size)
+        assertEquals("edited on the PC", readLocal("a.pdf"))
+    }
+
+    @Test
     fun identicalFilesOnBothSidesAreJustRecorded() {
         writeLocal("a.md", "same"); remote.put("a.md", "same")
         val r = engine().sync(all)

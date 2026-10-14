@@ -36,6 +36,9 @@ interface VaultFs {
     /** Deletes leftover temp files from interrupted writes in [dir]. Returns how many. */
     fun cleanTempFiles(dir: String): Int
 
+    /** The file on disk, for APIs that need one (e.g. Android's PdfRenderer); null if not local. */
+    fun localFile(path: String): java.io.File? = null
+
     companion object {
         const val TEMP_SUFFIX = ".inknotes-tmp"
 

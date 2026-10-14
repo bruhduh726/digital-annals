@@ -25,6 +25,7 @@ private sealed interface Screen {
     data object Home : Screen
     data object Sync : Screen
     data class Note(val path: String) : Screen
+    data class Notebook(val path: String) : Screen
 
     /**
      * @param returnTo note to go back to when the canvas closes
@@ -48,7 +49,7 @@ fun AppRoot(onImmersiveChanged: (Boolean) -> Unit) {
     // Open notes keep their editor state (text, cursor, undo) while a sketch is being drawn.
     val editors = remember(vaultPath) { mutableStateMapOf<String, NoteEditorState>() }
 
-    onImmersiveChanged(screen is Screen.Sketch)
+    onImmersiveChanged(screen is Screen.Sketch || screen is Screen.Notebook)
 
     // Pull changes from other devices whenever the app comes to the foreground.
     LifecycleResumeEffect(vaultPath) {
@@ -58,7 +59,7 @@ fun AppRoot(onImmersiveChanged: (Boolean) -> Unit) {
 
     fun openNote(path: String) {
         prefs.addRecentNote(path)
-        screen = Screen.Note(path)
+        screen = if (isPdf(path)) Screen.Notebook(path) else Screen.Note(path)
     }
 
     when (val s = screen) {
@@ -112,6 +113,13 @@ fun AppRoot(onImmersiveChanged: (Boolean) -> Unit) {
                     openNote(other)
                 },
             )
+        }
+        is Screen.Notebook -> {
+            val session = remember(s) { NotebookSession(fs!!, s.path) }
+            NotebookScreen(fs!!, session, onClose = {
+                tab = HomeTab.NOTES
+                screen = Screen.Home
+            })
         }
         is Screen.Sketch -> {
             val session = remember(s) { SketchSession(fs!!, prefs.inkFolder, s.path) }

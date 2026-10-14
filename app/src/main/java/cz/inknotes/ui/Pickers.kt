@@ -81,15 +81,15 @@ fun SketchPickerDialog(fs: VaultFs, inkDir: String, thumbnails: Thumbnails, onDi
     )
 }
 
-/** All Markdown files in the vault (hidden folders skipped), most recently modified first. */
-fun listNotes(fs: VaultFs, limit: Int = 2000): List<VaultEntry> {
+/** All Markdown files (optionally also PDFs) in the vault (hidden folders skipped), most recently modified first. */
+fun listNotes(fs: VaultFs, limit: Int = 2000, includePdf: Boolean = false): List<VaultEntry> {
     val out = ArrayList<VaultEntry>()
     fun walk(dir: String) {
         if (out.size >= limit) return
         val entries = runCatching { fs.list(dir) }.getOrElse { return }
         for (e in entries) {
             if (SyncEngine.isIgnored(e.path)) continue
-            if (e.isDirectory) walk(e.path) else if (e.name.endsWith(".md", ignoreCase = true)) out += e
+            if (e.isDirectory) walk(e.path) else if (e.name.endsWith(".md", ignoreCase = true) || (includePdf && isPdf(e.name))) out += e
         }
     }
     walk("")

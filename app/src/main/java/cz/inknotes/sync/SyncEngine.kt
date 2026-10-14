@@ -2,6 +2,7 @@ package cz.inknotes.sync
 
 import cz.inknotes.vault.FileNames
 import cz.inknotes.vault.FileStamp
+import cz.inknotes.vault.FileVersion
 import cz.inknotes.vault.VaultFs
 import java.time.LocalDateTime
 
@@ -93,6 +94,21 @@ class SyncEngine(
         paths += localFiles.keys
         paths += remoteFiles.keys
 
+        // A changed modified time with unchanged content is not an edit (Android can reset mtimes
+        // after renames): just remember the new stamp.
+        var refreshed = false
+        for (p in paths) {
+            val l = localFiles[p] ?: continue
+            val s = state.files[p] ?: continue
+            if (l == s.localStamp || s.hash == null) continue
+            val same = runCatching { FileVersion.sha256(local.readBytes(p)) == s.hash }.getOrDefault(false)
+            if (same) {
+                state.files[p] = s.copy(mtime = l.mtime, size = l.size)
+                refreshed = true
+            }
+        }
+        if (refreshed) store.save(state)
+
         val plan = paths.mapNotNull { p -> plan(p, localFiles[p], remoteFiles[p], state.files[p]) }
         val deletions = plan.filter { it.action == Action.DELETE_LOCAL || it.action == Action.DELETE_REMOTE }
         if (!allowMassDeletion && deletions.size > MASS_DELETE_MIN &&
@@ -120,7 +136,7 @@ class SyncEngine(
                 ifMatch = if (existsRemotely) known?.etag else null,
                 mustNotExist = !existsRemotely,
             )
-            state.files[path] = SyncedFile.of(stamp, etag)
+            state.files[path] = SyncedFile.of(stamp, etag, bytes)
             uploaded += path
         }
 
@@ -128,7 +144,7 @@ class SyncEngine(
             val (bytes, etag) = remote.download(path)
             check(local.stat(path) == expectedLocal) { "changed on this device during sync" }
             local.writeAtomic(path, bytes)
-            state.files[path] = SyncedFile.of(local.stat(path)!!, etag)
+            state.files[path] = SyncedFile.of(local.stat(path)!!, etag, bytes)
             downloaded += path
         }
 
@@ -165,7 +181,7 @@ class SyncEngine(
                     Action.BOTH_NEW -> {
                         val (bytes, etag) = remote.download(p)
                         if (bytes.contentEquals(local.readBytes(p))) {
-                            state.files[p] = SyncedFile.of(item.local!!, etag)
+                            state.files[p] = SyncedFile.of(item.local!!, etag, bytes)
                         } else {
                             keepBoth(p, item.local!!)
                         }
