@@ -8,6 +8,7 @@ import cz.inknotes.pdf.PageLayout
 import cz.inknotes.pdf.PdfInk
 import cz.inknotes.vault.DocumentStore
 import cz.inknotes.vault.FileVersion
+import cz.inknotes.vault.Recovery
 import cz.inknotes.vault.VaultFs
 import kotlinx.coroutines.sync.Mutex
 import java.io.ByteArrayOutputStream
@@ -103,6 +104,18 @@ class NotebookSession(private val fs: VaultFs, path: String) {
         version = result.version
         return result
     }
+
+    /** The strokes as page-local file strokes, for a rescue copy. */
+    fun rescue(strokes: List<Stroke>): List<Recovery.PageStroke> =
+        assign(strokes).flatMap { (page, list) -> list.map { Recovery.PageStroke(page, it.stroke) } }
+
+    /** Canvas strokes for the rescued strokes that [current] does not contain yet. */
+    fun restorable(copy: Recovery.Copy, current: List<Stroke>): List<Stroke> =
+        Recovery.missing(copy.strokes, rescue(current)).map { s ->
+            // Pages deleted since then: put the strokes on the last page rather than lose them.
+            val slot = layout.slots[s.page.coerceIn(0, layout.slots.lastIndex)]
+            InkConvert.fromModel(layout.shift(s.stroke, slot.top))
+        }
 
     /** Groups strokes by the page their first point lies on, converted to that page's units. */
     private fun assign(strokes: List<Stroke>): Map<Int, List<PdfInk.PageStroke>> {

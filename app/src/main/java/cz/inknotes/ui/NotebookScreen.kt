@@ -42,16 +42,19 @@ import cz.inknotes.pdf.NotebookFactory
 import cz.inknotes.sync.SyncManager
 import cz.inknotes.sync.SyncPrefs
 import cz.inknotes.vault.DocumentStore
+import cz.inknotes.vault.Recovery
 import cz.inknotes.vault.VaultFs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
  * Writing on a PDF: a handwritten notebook or any other PDF. Pages scroll vertically; ink is
- * stored as standard annotations (see PdfInk). Saves on Done/back and when the app goes to the
- * background; reloads on resume if the file changed elsewhere and there are no local edits.
+ * stored as standard annotations (see PdfInk). Saves on Save, Done/back, [AUTOSAVE_MS] after the
+ * last stroke and when the app goes to the background; reloads on resume if the file changed
+ * elsewhere and there are no local edits. A failed save leaves a rescue copy ([Recovery]).
  */
 @Composable
 fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
@@ -63,6 +66,11 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var currentPage by remember { mutableIntStateOf(0) }
     var confirmDelete by remember { mutableStateOf(false) }
+    val recovery = remember { recoveryStore(context) }
+    var recoveryOffer by remember { mutableStateOf<Recovery.Copy?>(null) }
+    /** Rescue copy whose strokes are on the canvas; deleted after the next successful save. */
+    var pendingRecovery by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
 
@@ -85,22 +93,42 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         LiveServer.shareViewport(v)
         currentPage = o.layout.pageAt(v.centerDocY).coerceAtLeast(0)
         session.dirty = false
+        tools.saveState = SaveState.SAVED
     }
 
     fun save(then: (Result<DocumentStore.SaveResult?>) -> Unit = {}) {
         val v = canvas
         if (v == null || opened == null || !session.dirty) { then(Result.success(null)); return }
         val strokes = v.strokesSnapshot()
+        val key = session.path
+        val pending = pendingRecovery
         session.dirty = false
+        tools.saveState = SaveState.SAVING
         AppScope.launch {
             val result = runCatching { session.lock.withLock { session.save(strokes) } }
-            if (result.isFailure) session.dirty = true
+            var rescue: Result<Unit>? = null
+            if (result.isFailure) {
+                session.dirty = true
+                // Keep everything on the canvas in a separate file, so nothing is lost even if the page is left.
+                rescue = runCatching {
+                    session.lock.withLock { recovery.write(Recovery.Copy(key, System.currentTimeMillis(), session.rescue(strokes))) }
+                }
+            } else if (pending != null) recovery.delete(pending)
             withContext(Dispatchers.Main) {
                 val r = result.getOrNull()
                 if (r is DocumentStore.SaveResult.SavedAsConflict) {
                     toast("${r.originalPath.substringAfterLast('/')} changed on another device. Your version was saved as ${r.path.substringAfterLast('/')}.")
                 }
-                result.exceptionOrNull()?.let { toast("Saving failed: ${it.message}") }
+                result.exceptionOrNull()?.let { e ->
+                    saveError = saveFailedMessage(e, rescue!!)
+                    if (rescue.isSuccess) pendingRecovery = key
+                }
+                if (result.isSuccess && pendingRecovery == pending) pendingRecovery = null
+                tools.saveState = when {
+                    result.isFailure -> SaveState.FAILED
+                    session.dirty -> SaveState.UNSAVED
+                    else -> SaveState.SAVED
+                }
                 syncAfter(r)
                 then(result)
             }
@@ -120,11 +148,15 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         busy = true
         val strokes = v.strokesSnapshot()
         AppScope.launch {
+            val key = session.path
             val result = runCatching {
                 session.lock.withLock {
                     val r = op(strokes)
                     r to session.open()
                 }
+            }
+            val rescue = result.exceptionOrNull()?.let {
+                runCatching { session.lock.withLock { recovery.write(Recovery.Copy(key, System.currentTimeMillis(), session.rescue(strokes))) } }
             }
             withContext(Dispatchers.Main) {
                 busy = false
@@ -132,7 +164,13 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                     opened = o
                     show(v, o, scrollTo)
                     syncAfter(r)
-                }.onFailure { toast("Page change failed: ${it.message}") }
+                    // The page operation saved everything first, so a rescue copy is no longer needed.
+                    pendingRecovery?.let { k -> AppScope.launch { recovery.delete(k) } }
+                    pendingRecovery = null
+                }.onFailure {
+                    saveError = "Adding or deleting the page failed. " + saveFailedMessage(it, rescue!!)
+                    if (rescue.isSuccess) pendingRecovery = key
+                }
             }
         }
     }
@@ -145,11 +183,18 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         }
         result.onSuccess {
             opened = it
+            recoveryOffer = withContext(Dispatchers.IO) { runCatching { recovery.find(session.path) }.getOrNull() }
             if (it.rotatedPages > 0) toast("This PDF has ${it.rotatedPages} rotated pages; writing on them is not supported yet.")
         }.onFailure {
             toast("Cannot open PDF: ${it.message}")
             onClose()
         }
+    }
+    // Autosave a while after the last stroke (restarted by every edit).
+    LaunchedEffect(tools.editCount) {
+        if (tools.editCount == 0) return@LaunchedEffect
+        delay(AUTOSAVE_MS)
+        if (canvas?.isDrawing == false && !busy && !closing) save()
     }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -205,6 +250,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             canvas = canvas,
             closing = closing,
             onDone = ::close,
+            onSave = { if (canvas?.isDrawing == false && !busy) save() },
             onClear = {
                 o.layout.slots.getOrNull(currentPage)?.let { canvas?.clearRange(it.top - o.layout.gap / 2, it.bottom + o.layout.gap / 2) }
             },
@@ -230,6 +276,43 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                 }
             }
         }
+    }
+
+    saveError?.let { msg ->
+        SaveFailedDialog(msg, onRetry = { saveError = null; save() }, onDismiss = { saveError = null })
+    }
+
+    val offer = recoveryOffer
+    if (offer != null && canvas != null && !busy) {
+        RecoveryDialog(
+            copy = offer,
+            onRestore = {
+                recoveryOffer = null
+                val v = canvas ?: return@RecoveryDialog
+                val current = v.strokesSnapshot()
+                AppScope.launch {
+                    val missing = runCatching { session.lock.withLock { session.restorable(offer, current) } }
+                    withContext(Dispatchers.Main) {
+                        missing.onSuccess { list ->
+                            if (list.isEmpty()) {
+                                toast("Nothing was missing: everything in the rescue copy is already saved.")
+                                AppScope.launch { recovery.delete(offer.path) }
+                            } else {
+                                v.addStrokes(list)
+                                pendingRecovery = offer.path
+                                toast("Restored ${list.size} strokes")
+                                save()
+                            }
+                        }.onFailure { toast("Restoring failed: ${it.message}") }
+                    }
+                }
+            },
+            onDiscard = {
+                recoveryOffer = null
+                AppScope.launch { recovery.delete(offer.path) }
+            },
+            onLater = { recoveryOffer = null },
+        )
     }
 
     if (confirmDelete) {

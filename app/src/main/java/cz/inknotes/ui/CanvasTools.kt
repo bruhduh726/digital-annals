@@ -34,6 +34,8 @@ import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -87,11 +89,16 @@ class CanvasToolsState(context: Context) {
     var editingColor by mutableStateOf<Int?>(null)
     var editingSize by mutableStateOf<Int?>(null)
     var showSettings by mutableStateOf(false)
+    var saveState by mutableStateOf(SaveState.SAVED)
+    /** Incremented on every stroke change; drives autosave. */
+    var editCount by mutableIntStateOf(0)
 
     /** Hooks the canvas callbacks; [onEdited] fires for every stroke change (mark unsaved). */
     fun bind(v: InkCanvasView, onEdited: () -> Unit) {
         v.onHistoryChanged = { u, r ->
             canUndo = u; canRedo = r
+            editCount++
+            if (saveState != SaveState.SAVING) saveState = SaveState.UNSAVED
             onEdited()
         }
         v.onSelectionChanged = { selectionCount = it }
@@ -136,6 +143,7 @@ fun BoxScope.CanvasTools(
     canvas: InkCanvasView?,
     closing: Boolean,
     onDone: () -> Unit,
+    onSave: () -> Unit,
     onClear: () -> Unit,
     clearLabel: String,
     pageBackground: PageBackground? = null,
@@ -156,7 +164,7 @@ fun BoxScope.CanvasTools(
             ) {
                 Section {
                     ToolButton(Icons.Default.Check, "Done (save and close)", enabled = !closing, onClick = onDone)
-                    ToolButton(Icons.Default.ChevronLeft, "Hide toolbar", onClick = { state.expanded = false })
+                    SaveButton(state.saveState, onClick = onSave)
                 }
                 Section {
                     ToolButton(Icons.Default.Edit, "Pen", selected = state.tool == Tool.PEN, onClick = { state.tool = Tool.PEN })
@@ -198,6 +206,7 @@ fun BoxScope.CanvasTools(
                         onClick = { state.locked = !state.locked; state.prefs.locked = state.locked },
                     )
                     ToolButton(Icons.Default.GridOn, "Page and pen settings", onClick = { state.showSettings = true })
+                    ToolButton(Icons.Default.ChevronLeft, "Hide toolbar", onClick = { state.expanded = false })
                 }
             }
         }
@@ -369,6 +378,38 @@ private fun SelectableBox(
 fun ToolButton(icon: ImageVector, description: String, selected: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     SelectableBox(selected = selected, enabled = enabled, onClick = onClick) {
         Icon(icon, contentDescription = description, modifier = Modifier.size(22.dp))
+    }
+}
+
+/** Save without leaving the page; shows whether everything is saved. */
+@Composable
+private fun SaveButton(state: SaveState, onClick: () -> Unit) {
+    val description = when (state) {
+        SaveState.SAVED -> "Saved"
+        SaveState.UNSAVED -> "Save (unsaved changes)"
+        SaveState.SAVING -> "Saving"
+        SaveState.FAILED -> "Saving failed: tap to try again"
+    }
+    SelectableBox(selected = false, enabled = state != SaveState.SAVING, onClick = onClick) {
+        when (state) {
+            SaveState.SAVING -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            else -> Box {
+                Icon(
+                    Icons.Default.Save, contentDescription = description, modifier = Modifier.size(22.dp),
+                    tint = when (state) {
+                        SaveState.SAVED -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                        SaveState.FAILED -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                )
+                if (state != SaveState.SAVED) {
+                    Box(
+                        Modifier.align(Alignment.TopEnd).size(8.dp).clip(CircleShape)
+                            .background(if (state == SaveState.FAILED) MaterialTheme.colorScheme.error else Color(0xFFF57C00)),
+                    )
+                }
+            }
+        }
     }
 }
 

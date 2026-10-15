@@ -33,6 +33,10 @@ ordinary files in one vault folder, synced two-way with Nextcloud by the app its
   tablet, drag a corner to zoom it, double-click anywhere to send the tablet there. Works over the
   USB debugging connection only; nothing is exposed to the network. Without the shortcut:
   `tools\live-viewer.bat` (Linux/macOS: `tools/live-viewer.sh`).
+- **Saving**: the save button next to ✓ saves without leaving the page (dot = unsaved, red = the
+  last save failed). Documents also save 30 s after the last stroke, on Done/back and when the app
+  goes to the background. If a save fails, the strokes stay on the page and a rescue copy is written
+  to the app's private storage; opening the document again offers to restore the missing strokes.
 - **Sync**: Settings → Nextcloud sync. Choose the server folder that mirrors the vault and which
   vault folders to sync. Syncs after each save and when the app opens; nothing is ever overwritten
   (both versions are kept as `name (conflict …).ext`).

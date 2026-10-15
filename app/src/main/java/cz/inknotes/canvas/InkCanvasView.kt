@@ -295,6 +295,13 @@ class InkCanvasView(
     }
 
     /** Adds an offset copy of the selection on top and selects the copy, ready to be dragged. */
+    /** Adds strokes in one undoable step (e.g. restored from a rescue copy). */
+    fun addStrokes(strokes: List<Stroke>) {
+        if (mode != Mode.NONE || strokes.isEmpty()) return
+        clearSelection()
+        history.add(strokes)
+    }
+
     fun copySelection() {
         if (mode != Mode.NONE || selection.isEmpty()) return
         val offset = COPY_OFFSET_PX / viewport.scale

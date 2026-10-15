@@ -21,14 +21,17 @@ import cz.inknotes.live.LiveServer
 import cz.inknotes.sync.SyncManager
 import cz.inknotes.sync.SyncPrefs
 import cz.inknotes.vault.DocumentStore
+import cz.inknotes.vault.Recovery
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Edits one sketch file. Saves on Done/back and when the app goes to the background; on resume,
- * reloads the file if it changed elsewhere (sync) and there are no local edits.
+ * Edits one sketch file. Saves on Save, Done/back, [AUTOSAVE_MS] after the last stroke and when
+ * the app goes to the background; on resume, reloads the file if it changed elsewhere (sync) and
+ * there are no local edits. A failed save leaves a rescue copy ([Recovery]).
  */
 @Composable
 fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMessage?) -> Unit) {
@@ -38,6 +41,11 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
     var closing by remember { mutableStateOf(false) }
     var background by remember { mutableStateOf(tools.prefs.background) }
     var canvas by remember { mutableStateOf<InkCanvasView?>(null) }
+    val recovery = remember { recoveryStore(context) }
+    var recoveryOffer by remember { mutableStateOf<Recovery.Copy?>(null) }
+    /** Rescue copy whose strokes are on the canvas; deleted after the next successful save. */
+    var pendingRecovery by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
 
@@ -48,16 +56,34 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
         val strokes = v.strokesSnapshot()
         val bg = background
         val options = appPrefs.svgOptions
+        val key = session.recoveryKey
+        val pending = pendingRecovery
         session.dirty = false
+        tools.saveState = SaveState.SAVING
         AppScope.launch {
             val result = runCatching { session.lock.withLock { session.save(strokes, bg, options) } }
-            if (result.isFailure) session.dirty = true
+            var rescue: Result<Unit>? = null
+            if (result.isFailure) {
+                session.dirty = true
+                rescue = runCatching {
+                    session.lock.withLock { recovery.write(Recovery.Copy(key, System.currentTimeMillis(), session.rescue(strokes))) }
+                }
+            } else if (pending != null) recovery.delete(pending)
             withContext(Dispatchers.Main) {
                 val r = result.getOrNull()
                 if (r is DocumentStore.SaveResult.SavedAsConflict && !closing) {
                     toast("${r.originalPath.substringAfterLast('/')} changed on another device. Your version was saved as ${r.path.substringAfterLast('/')}.")
                 }
-                result.exceptionOrNull()?.let { toast("Saving failed: ${it.message}") }
+                result.exceptionOrNull()?.let { e ->
+                    saveError = saveFailedMessage(e, rescue!!)
+                    if (rescue.isSuccess) pendingRecovery = key
+                }
+                if (result.isSuccess && pendingRecovery == pending) pendingRecovery = null
+                tools.saveState = when {
+                    result.isFailure -> SaveState.FAILED
+                    session.dirty -> SaveState.UNSAVED
+                    else -> SaveState.SAVED
+                }
                 if (r != null && SyncPrefs(context).autoAfterSave) SyncManager.syncFiles(context, listOf(r.path))
                 then(result)
             }
@@ -95,11 +121,19 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
             LiveServer.shareViewport(v)
             if (session.path != null) background = it.background
             session.dirty = false
+            tools.saveState = SaveState.SAVED
             loaded = true
+            recoveryOffer = withContext(Dispatchers.IO) { runCatching { recovery.find(session.recoveryKey) }.getOrNull() }
         }.onFailure {
             toast(it.message ?: "Cannot open sketch")
             onClose(null)
         }
+    }
+    // Autosave a while after the last stroke (restarted by every edit).
+    LaunchedEffect(tools.editCount) {
+        if (tools.editCount == 0 || !loaded) return@LaunchedEffect
+        delay(AUTOSAVE_MS)
+        if (canvas?.isDrawing == false && !closing) save()
     }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -114,6 +148,7 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
                     v.loadStrokes(reloaded.strokes)
                     background = reloaded.background
                     session.dirty = false
+                    tools.saveState = SaveState.SAVED
                     toast("Reloaded: the sketch changed on another device")
                 }
             }
@@ -145,10 +180,41 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
             canvas = canvas,
             closing = closing,
             onDone = ::close,
+            onSave = { if (canvas?.isDrawing == false) save() },
             onClear = { canvas?.clearAll() },
             clearLabel = "Clear sketch (undoable)",
             pageBackground = background,
-            onPageBackground = { background = it; tools.prefs.background = it; if (loaded) session.dirty = true },
+            onPageBackground = { background = it; tools.prefs.background = it; if (loaded) { session.dirty = true; tools.saveState = SaveState.UNSAVED } },
+        )
+    }
+
+    saveError?.let { msg ->
+        SaveFailedDialog(msg, onRetry = { saveError = null; save() }, onDismiss = { saveError = null })
+    }
+
+    val offer = recoveryOffer
+    if (offer != null && loaded) {
+        RecoveryDialog(
+            copy = offer,
+            onRestore = {
+                recoveryOffer = null
+                val v = canvas ?: return@RecoveryDialog
+                val missing = session.restorable(offer, v.strokesSnapshot())
+                if (missing.isEmpty()) {
+                    toast("Nothing was missing: everything in the rescue copy is already saved.")
+                    AppScope.launch { recovery.delete(offer.path) }
+                } else {
+                    v.addStrokes(missing)
+                    pendingRecovery = offer.path
+                    toast("Restored ${missing.size} strokes")
+                    save()
+                }
+            },
+            onDiscard = {
+                recoveryOffer = null
+                AppScope.launch { recovery.delete(offer.path) }
+            },
+            onLater = { recoveryOffer = null },
         )
     }
 }

@@ -11,6 +11,7 @@ import cz.inknotes.svg.SvgWriter
 import cz.inknotes.vault.DocumentStore
 import cz.inknotes.vault.FileNames
 import cz.inknotes.vault.FileVersion
+import cz.inknotes.vault.Recovery
 import cz.inknotes.vault.VaultFs
 import java.time.LocalDateTime
 import kotlinx.coroutines.sync.Mutex
@@ -76,6 +77,15 @@ class SketchSession(
         version = result.version
         return result
     }
+
+    /** Key of this sketch's rescue copy. */
+    val recoveryKey: String get() = path ?: Recovery.NEW_SKETCH
+
+    fun rescue(strokes: List<Stroke>): List<Recovery.PageStroke> = strokes.map { Recovery.PageStroke(0, InkConvert.toModel(it)) }
+
+    /** Canvas strokes for the rescued strokes that [current] does not contain yet. */
+    fun restorable(copy: Recovery.Copy, current: List<Stroke>): List<Stroke> =
+        Recovery.missing(copy.strokes, rescue(current)).map { InkConvert.fromModel(it.stroke) }
 
     private fun backgroundOf(data: SketchData) = PageBackground(
         style = BackgroundStyle.entries.firstOrNull { it.name.equals(data.background, ignoreCase = true) }
