@@ -14,10 +14,11 @@ import java.io.ByteArrayOutputStream
 
 class NotebookTest {
 
+    /** Saved like the app saves notebooks. */
     private fun incremental(bytes: ByteArray, edit: (PDDocument) -> Unit): ByteArray =
         PDDocument.load(bytes).use { doc ->
             edit(doc)
-            ByteArrayOutputStream().also { doc.saveIncremental(it) }.toByteArray()
+            PdfSave.incremental(doc, bytes)
         }
 
     @Test
@@ -93,5 +94,17 @@ class NotebookTest {
             assertEquals(2, doc.numberOfPages)
             assertEquals(listOf(stroke), PdfInk.read(doc, 1)) // former page 3
         }
+    }
+
+    /** The last trailer's /Size must cover every object number in the file (readers rely on it). */
+    @Test
+    fun deletingAPageKeepsTheTrailerSizeValid() {
+        val v1 = NotebookFactory.create(NotebookFactory.Spec(pages = 3))
+        val v2 = incremental(v1) { NotebookPages.insertAfter(it, 0) }
+        val v3 = incremental(v2) { NotebookPages.delete(it, 1) }
+        val text = String(v3, Charsets.ISO_8859_1)
+        val highest = Regex("""(\d+) 0 obj""").findAll(text).maxOf { it.groupValues[1].toInt() }
+        val size = Regex("""/Size (\d+)""").findAll(text).last().groupValues[1].toInt()
+        assertTrue("last /Size $size, highest object $highest", size > highest)
     }
 }

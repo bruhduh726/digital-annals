@@ -6,12 +6,12 @@ import cz.inknotes.canvas.InkConvert
 import cz.inknotes.pdf.NotebookPages
 import cz.inknotes.pdf.PageLayout
 import cz.inknotes.pdf.PdfInk
+import cz.inknotes.pdf.PdfSave
 import cz.inknotes.vault.DocumentStore
 import cz.inknotes.vault.FileVersion
 import cz.inknotes.vault.Recovery
 import cz.inknotes.vault.VaultFs
 import kotlinx.coroutines.sync.Mutex
-import java.io.ByteArrayOutputStream
 import java.util.IdentityHashMap
 
 /**
@@ -65,14 +65,15 @@ class NotebookSession(private val fs: VaultFs, path: String) {
     /** Writes [strokes]; returns null when the file already contained exactly these strokes. */
     fun save(strokes: List<Stroke>): DocumentStore.SaveResult? {
         val byPage = assign(strokes)
-        val bytes = PDDocument.load(fs.readBytes(path)).use { doc ->
+        val original = fs.readBytes(path)
+        val bytes = PDDocument.load(original).use { doc ->
             var changed = false
             for (slot in layout.slots) {
                 if (slot.index >= doc.numberOfPages) break
                 changed = PdfInk.write(doc, slot.index, byPage[slot.index].orEmpty()) or changed
             }
             if (!changed) return null
-            ByteArrayOutputStream().also { doc.saveIncremental(it) }.toByteArray()
+            PdfSave.incremental(doc, original)
         }
         return commit(bytes)
     }
@@ -91,9 +92,10 @@ class NotebookSession(private val fs: VaultFs, path: String) {
     }
 
     private fun pageOperation(edit: (PDDocument) -> Unit): DocumentStore.SaveResult {
-        val bytes = PDDocument.load(fs.readBytes(path)).use { doc ->
+        val original = fs.readBytes(path)
+        val bytes = PDDocument.load(original).use { doc ->
             edit(doc)
-            ByteArrayOutputStream().also { doc.saveIncremental(it) }.toByteArray()
+            PdfSave.incremental(doc, original)
         }
         return commit(bytes)
     }
