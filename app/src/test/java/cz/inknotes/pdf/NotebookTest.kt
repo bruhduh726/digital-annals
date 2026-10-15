@@ -1,6 +1,8 @@
 package cz.inknotes.pdf
 
+import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import cz.inknotes.model.InkBrush
 import cz.inknotes.model.InkStroke
@@ -61,6 +63,22 @@ class NotebookTest {
             assertEquals(4, doc.numberOfPages)
             val first = doc.getPage(0).cosObject.getDictionaryObject(COSName.CONTENTS)
             assertSame(first, doc.getPage(1).cosObject.getDictionaryObject(COSName.CONTENTS))
+        }
+    }
+
+    /** Regression: content appended to page 1 (after the background) was copied onto new pages. */
+    @Test
+    fun newPageGetsOnlyTheBackgroundOfPageOne() {
+        val v1 = NotebookFactory.create(NotebookFactory.Spec(pages = 1))
+        val v2 = PDDocument.load(v1).use { doc ->
+            PDPageContentStream(doc, doc.getPage(0), PDPageContentStream.AppendMode.APPEND, true).use { it.addRect(10f, 10f, 50f, 50f); it.fill() }
+            ByteArrayOutputStream().also { doc.save(it) }.toByteArray()
+        }
+        val v3 = incremental(v2) { NotebookPages.insertAfter(it, 0) }
+        PDDocument.load(v3).use { doc ->
+            val first = doc.getPage(0).cosObject.getDictionaryObject(COSName.CONTENTS) as COSArray
+            assertEquals(2, first.size())
+            assertSame(first.getObject(0), doc.getPage(1).cosObject.getDictionaryObject(COSName.CONTENTS))
         }
     }
 

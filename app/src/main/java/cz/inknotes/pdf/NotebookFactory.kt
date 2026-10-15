@@ -1,6 +1,7 @@
 package cz.inknotes.pdf
 
 import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
@@ -111,7 +112,13 @@ object NotebookPages {
         val page = PDPage(ref.mediaBox)
         if (NotebookFactory.isNotebook(doc)) {
             val template = doc.getPage(0).cosObject
-            template.getItem(COSName.CONTENTS)?.let { page.cosObject.setItem(COSName.CONTENTS, it) }
+            // Only the background: the notebook writes it as the first content stream, and anything
+            // added to the first page later (e.g. content appended by another tool) must not be copied.
+            when (val contents = template.getItem(COSName.CONTENTS)) {
+                is COSArray -> if (contents.size() > 0) page.cosObject.setItem(COSName.CONTENTS, contents.get(0))
+                null -> {}
+                else -> page.cosObject.setItem(COSName.CONTENTS, contents)
+            }
             template.getItem(COSName.RESOURCES)?.let { page.cosObject.setItem(COSName.RESOURCES, it) }
         }
         doc.pages.insertAfter(page, ref)
