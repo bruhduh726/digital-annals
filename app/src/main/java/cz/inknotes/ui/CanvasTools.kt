@@ -88,6 +88,8 @@ class CanvasToolsState(context: Context) {
     var expanded by mutableStateOf(true)
     var editingColor by mutableStateOf<Int?>(null)
     var editingSize by mutableStateOf<Int?>(null)
+    var editingEraserSize by mutableStateOf(false)
+    var eraserRadiusPx by mutableFloatStateOf(prefs.eraserRadiusPx)
     var showSettings by mutableStateOf(false)
     var saveState by mutableStateOf(SaveState.SAVED)
     /** Incremented on every stroke change; drives autosave. */
@@ -112,6 +114,12 @@ class CanvasToolsState(context: Context) {
         v.usePrediction = prediction
         v.holdToStraighten = holdToStraighten
         v.locked = locked
+        v.eraserRadiusPx = eraserRadiusPx
+    }
+
+    fun pickEraserRadius(r: Float) {
+        eraserRadiusPx = r.coerceIn(CanvasPrefs.MIN_ERASER_RADIUS_PX, CanvasPrefs.MAX_ERASER_RADIUS_PX)
+        prefs.eraserRadiusPx = eraserRadiusPx
     }
 
     // Picking a color or width restyles a selection, and switches from the eraser back to the pen.
@@ -168,7 +176,11 @@ fun BoxScope.CanvasTools(
                 }
                 Section {
                     ToolButton(Icons.Default.Edit, "Pen", selected = state.tool == Tool.PEN, onClick = { state.tool = Tool.PEN })
-                    EraserButton(selected = state.tool == Tool.ERASER, onClick = { state.tool = Tool.ERASER })
+                    EraserButton(
+                        selected = state.tool == Tool.ERASER,
+                        onClick = { state.tool = Tool.ERASER },
+                        onLongClick = { state.editingEraserSize = true },
+                    )
                     ToolButton(Icons.Default.HorizontalRule, "Straight line", selected = state.tool == Tool.LINE, onClick = { state.tool = Tool.LINE })
                     ToolButton(Icons.Default.HighlightAlt, "Lasso select", selected = state.tool == Tool.SELECT, onClick = { state.tool = Tool.SELECT })
                     ToolButton(Icons.AutoMirrored.Filled.Undo, "Undo", enabled = state.canUndo, onClick = { canvas?.undo() })
@@ -255,6 +267,13 @@ fun BoxScope.CanvasTools(
                 state.sizeIndex = slot; state.prefs.sizeIndex = slot
                 state.editingSize = null
             },
+        )
+    }
+    if (state.editingEraserSize) {
+        EraserSizeDialog(
+            initial = state.eraserRadiusPx,
+            onDismiss = { state.editingEraserSize = false },
+            onPick = { picked -> state.pickEraserRadius(picked); state.editingEraserSize = false },
         )
     }
     if (state.showSettings) {
@@ -414,8 +433,8 @@ private fun SaveButton(state: SaveState, onClick: () -> Unit) {
 }
 
 @Composable
-private fun EraserButton(selected: Boolean, onClick: () -> Unit) {
-    SelectableBox(selected = selected, onClick = onClick) {
+private fun EraserButton(selected: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
+    SelectableBox(selected = selected, onClick = onClick, onLongClick = onLongClick) {
         // Simple eraser glyph: a tilted block with a light tip.
         Row(Modifier.rotate(-40f)) {
             Box(Modifier.size(width = 9.dp, height = 12.dp).background(Color(0xFFE57373), RoundedCornerShape(topStart = 3.dp, bottomStart = 3.dp)))
@@ -488,6 +507,34 @@ private fun SizeDialog(initial: Float, color: Color, onDismiss: () -> Unit, onPi
                     Box(Modifier.size((value * PREVIEW_DP_PER_UNIT).dp).clip(CircleShape).background(color))
                 }
                 Slider(value = value, onValueChange = { value = (it * 4).toInt() / 4f }, valueRange = 0.5f..15f)
+            }
+        },
+        confirmButton = { TextButton(onClick = { onPick(value) }) { Text("OK") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/** Eraser size is in screen pixels (constant on screen regardless of zoom), unlike pen thickness. */
+@Composable
+private fun EraserSizeDialog(initial: Float, onDismiss: () -> Unit, onPick: (Float) -> Unit) {
+    var value by remember { mutableFloatStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Eraser size") },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.height((2 * CanvasPrefs.MAX_ERASER_RADIUS_PX + 16f).dp), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier
+                            .size((value * 2).dp)
+                            .border(2.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f), CircleShape),
+                    )
+                }
+                Slider(
+                    value = value,
+                    onValueChange = { value = it },
+                    valueRange = CanvasPrefs.MIN_ERASER_RADIUS_PX..CanvasPrefs.MAX_ERASER_RADIUS_PX,
+                )
             }
         },
         confirmButton = { TextButton(onClick = { onPick(value) }) { Text("OK") } },

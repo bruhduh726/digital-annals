@@ -101,7 +101,12 @@ class Viewport(val pageWidth: Float) {
         if (viewWidth <= 0f) return
         val contentWidth = pageWidth * scale
         tx = if (contentWidth <= viewWidth) tx.coerceIn(0f, viewWidth - contentWidth)
-        else tx.coerceIn(viewWidth - contentWidth, 0f)
+        else {
+            // Zoomed in past fit width: let the page edge stop short of the view edge (as the top
+            // of the page already can, below), so the background beside the page stays reachable.
+            val marginX = viewWidth * OVERSCROLL_FRACTION
+            tx.coerceIn(viewWidth - contentWidth - marginX, marginX)
+        }
         // The top edge of the page may not move below the middle of the view.
         ty = ty.coerceAtMost(max(0f, viewHeight * 0.5f))
         if (contentHeight.isFinite()) ty = ty.coerceAtLeast(min(0f, viewHeight * 0.5f - contentHeight * scale))
@@ -110,5 +115,7 @@ class Viewport(val pageWidth: Float) {
     companion object {
         const val MIN_ZOOM = 0.25f
         const val MAX_ZOOM = 10f
+        /** How far past the left/right page edge panning can go, as a fraction of the view width. */
+        const val OVERSCROLL_FRACTION = 0.5f
     }
 }

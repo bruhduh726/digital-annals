@@ -43,6 +43,11 @@ class CanvasPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_LOCKED, false)
         set(v) = prefs.edit().putBoolean(KEY_LOCKED, v).apply()
 
+    /** Eraser radius in view pixels (independent of zoom, like the pen cursor). */
+    var eraserRadiusPx: Float
+        get() = prefs.getFloat(KEY_ERASER_RADIUS, DEFAULT_ERASER_RADIUS_PX)
+        set(v) = prefs.edit().putFloat(KEY_ERASER_RADIUS, v).apply()
+
     var background: PageBackground
         get() = PageBackground(
             style = runCatching { BackgroundStyle.valueOf(prefs.getString(KEY_BG_STYLE, null)!!) }
@@ -61,6 +66,10 @@ class CanvasPrefs(context: Context) {
         private const val KEY_LOCKED = "locked"
         private const val KEY_BG_STYLE = "background_style"
         private const val KEY_BG_SPACING = "background_spacing_mm"
+        private const val KEY_ERASER_RADIUS = "eraser_radius_px"
+        const val DEFAULT_ERASER_RADIUS_PX = 14f
+        const val MIN_ERASER_RADIUS_PX = 6f
+        const val MAX_ERASER_RADIUS_PX = 60f
 
         val DEFAULT_COLORS = listOf(
             0xFF000000.toInt(), // black

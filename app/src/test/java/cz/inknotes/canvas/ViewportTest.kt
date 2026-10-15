@@ -46,13 +46,21 @@ class ViewportTest {
     }
 
     @Test
-    fun pageCannotBePannedOffHorizontallyWhenZoomedIn() {
+    fun pageCanOverscrollPastItsEdgesWhenZoomedIn() {
         val v = viewport()
         v.zoomBy(2f, 0f, 0f) // page is 4000 px wide in a 2000 px view
         v.panBy(5000f, 0f)
-        assertEquals(0f, v.tx, eps)
+        // Stops with half the view width of background showing beside the page, not flush against it.
+        assertEquals(2000f * Viewport.OVERSCROLL_FRACTION, v.tx, eps)
         v.panBy(-99999f, 0f)
-        assertEquals(2000f - 4000f, v.tx, eps)
+        assertEquals(2000f - 4000f - 2000f * Viewport.OVERSCROLL_FRACTION, v.tx, eps)
+    }
+
+    @Test
+    fun pageFillsTheViewWhenNotZoomedIn() {
+        val v = viewport()
+        v.panBy(5000f, 0f) // at fit scale, no horizontal overscroll
+        assertEquals(0f, v.tx, eps)
     }
 
     @Test
