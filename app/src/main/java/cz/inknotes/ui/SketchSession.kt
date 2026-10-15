@@ -85,7 +85,7 @@ class SketchSession(
 
     /** Canvas strokes for the rescued strokes that [current] does not contain yet. */
     fun restorable(copy: Recovery.Copy, current: List<Stroke>): List<Stroke> =
-        Recovery.missing(copy.strokes, rescue(current)).map { InkConvert.fromModel(it.stroke) }
+        Recovery.missing(copy.strokes, rescue(current).map(Recovery::key)).map { InkConvert.fromModel(it.stroke) }
 
     private fun backgroundOf(data: SketchData) = PageBackground(
         style = BackgroundStyle.entries.firstOrNull { it.name.equals(data.background, ignoreCase = true) }

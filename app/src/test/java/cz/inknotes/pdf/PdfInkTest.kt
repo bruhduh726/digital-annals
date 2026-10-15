@@ -55,7 +55,7 @@ class PdfInkTest {
     @Test
     fun roundTripKeepsPressureAndOrder() {
         val strokes = (0 until 5).map(::pageStroke)
-        val out = saveIncremental(notebook()) { PdfInk.write(it, 1, strokes) }
+        val out = saveIncremental(notebook()) { PdfInk.writeNew(it, 1, strokes) }
         PDDocument.load(out).use { doc ->
             assertEquals(strokes.map { it.stroke }, PdfInk.read(doc, 1))
             assertEquals(emptyList<InkStroke>(), PdfInk.read(doc, 0))
@@ -66,13 +66,13 @@ class PdfInkTest {
     @Test
     fun manyNewStrokesFitInMemory() {
         val strokes = (0 until 1000).map(::pageStroke)
-        val out = saveIncremental(notebook()) { PdfInk.write(it, 0, strokes) }
+        val out = saveIncremental(notebook()) { PdfInk.writeNew(it, 0, strokes) }
         PDDocument.load(out).use { doc -> assertEquals(1000, PdfInk.read(doc, 0).size) }
     }
 
     @Test
     fun annotationsAreStandardInkWithAppearance() {
-        val out = saveIncremental(notebook()) { PdfInk.write(it, 0, listOf(pageStroke(0))) }
+        val out = saveIncremental(notebook()) { PdfInk.writeNew(it, 0, listOf(pageStroke(0))) }
         PDDocument.load(out).use { doc ->
             val page = doc.getPage(0)
             val a = page.annotations.single().cosObject
@@ -89,17 +89,52 @@ class PdfInkTest {
     }
 
     @Test
-    fun unchangedStrokesAreReusedSoIncrementsStaySmall() {
+    fun unchangedStrokesAreKeptByNameSoIncrementsStaySmall() {
         val first = (0 until 30).map(::pageStroke)
-        val v1 = saveIncremental(notebook()) { PdfInk.write(it, 0, first) }
-        val v2 = saveIncremental(v1) { PdfInk.write(it, 0, first + pageStroke(99)) }
-        var changed = true
-        val v3 = saveIncremental(v2) { changed = PdfInk.write(it, 0, first + pageStroke(99)) }
+        var names = emptyList<String>()
+        val v1 = saveIncremental(notebook()) { names = PdfInk.writeNew(it, 0, first).names }
+        val keep = names.map { n -> PdfInk.Item.Keep(n) { error("$n should be in the file") } }
+        var w2: PdfInk.Written? = null
+        val v2 = saveIncremental(v1) { w2 = PdfInk.write(it, 0, keep + PdfInk.Item.New(pageStroke(99))) }
+        var w3: PdfInk.Written? = null
+        val v3 = saveIncremental(v2) { doc -> w3 = PdfInk.write(doc, 0, w2!!.names.map { n -> PdfInk.Item.Keep(n) { error("missing") } }) }
         val oneStroke = v2.length() - v1.length()
-        assertTrue("adding one stroke appended $oneStroke bytes", oneStroke < 4000)
-        assertFalse("rewriting the same strokes changes nothing", changed)
+        assertTrue("adding one stroke appended $oneStroke bytes", oneStroke < 3000)
+        assertEquals(names, w2!!.names.take(30))
+        assertFalse("rewriting the same strokes changes nothing", w3!!.changed)
         assertTrue("an empty increment is tiny", v3.length() - v2.length() < 300)
-        PDDocument.load(v3).use { assertEquals(31, PdfInk.read(it, 0).size) }
+        PDDocument.load(v3).use { doc ->
+            assertEquals(first.map { it.stroke } + pageStroke(99).stroke, PdfInk.read(doc, 0))
+            assertEquals(w2!!.names, PdfInk.readStored(doc, 0).map { it.name })
+        }
+    }
+
+    /** A stroke whose annotation is not in the file (e.g. a conflict copy of another version) is written from its data. */
+    @Test
+    fun missingKeptStrokeIsWrittenFromItsFallback() {
+        var used = false
+        val out = saveIncremental(notebook()) { doc ->
+            PdfInk.write(doc, 0, listOf(PdfInk.Item.Keep("inknotes-not-there") { used = true; pageStroke(5) }))
+        }
+        assertTrue(used)
+        PDDocument.load(out).use { assertEquals(listOf(pageStroke(5).stroke), PdfInk.read(it, 0)) }
+    }
+
+    @Test
+    fun strokeWithoutOutlineIsStillStored() {
+        val bare = PdfInk.PageStroke(stroke(3), emptyList())
+        val out = saveIncremental(notebook()) { PdfInk.writeNew(it, 0, listOf(bare)) }
+        PDDocument.load(out).use { assertEquals(listOf(bare.stroke), PdfInk.read(it, 0)) }
+    }
+
+    @Test
+    fun inkListIsSimplifiedButKeepsEnds() {
+        val xs = (0..100).map { it.toFloat() }
+        val ys = xs.map { 0.01f * (it.toInt() % 2) } // jitter well below the tolerance
+        val line = InkAnnotation.simplify(xs, ys, 0.05f)
+        assertEquals(listOf(0f, 0f, 100f, 0f), line.toList())
+        val corner = InkAnnotation.simplify(listOf(0f, 10f, 20f), listOf(0f, 10f, 0f), 0.05f)
+        assertEquals(6, corner.size)
     }
 
     @Test
@@ -111,8 +146,8 @@ class PdfInkTest {
             doc.documentCatalog.cosObject.isNeedToBeUpdated = true
             (doc.documentCatalog.pages.cosObject).isNeedToBeUpdated = true
         }
-        val out = saveIncremental(withHighlight) { PdfInk.write(it, 0, listOf(pageStroke(1))) }
-        val out2 = saveIncremental(out) { PdfInk.write(it, 0, emptyList()) }
+        val out = saveIncremental(withHighlight) { PdfInk.writeNew(it, 0, listOf(pageStroke(1))) }
+        val out2 = saveIncremental(out) { PdfInk.writeNew(it, 0, emptyList()) }
         PDDocument.load(out2).use { doc ->
             val subtypes = doc.getPage(0).annotations.map { it.subtype }
             assertEquals(listOf("Highlight"), subtypes)

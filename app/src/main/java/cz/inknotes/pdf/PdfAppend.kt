@@ -1,0 +1,113 @@
+package cz.inknotes.pdf
+
+import java.io.OutputStream
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.zip.Deflater
+
+/**
+ * Appends an incremental update with new ink annotations and new versions of the changed pages'
+ * annotation lists, written directly from a [PdfStructure] — no parsing, so a save costs the
+ * same for a notebook with 50 or 50,000 strokes. The caller has already copied the original
+ * [PdfStructure.length] bytes to the output.
+ */
+object PdfAppend {
+
+    /** The strokes of one page to write, in z-order (as [PdfInk.write]). */
+    class PageUpdate(val page: Int, val items: List<PdfInk.Item>)
+
+    /** Result: the annotation names per update, and the structure after the update. */
+    class Appended(val names: List<List<String>>, val pages: Map<Int, List<PdfStructure.Annot>>, val startXref: Long, val nextNumber: Long, val length: Long)
+
+    /** Writes indirect objects and records their offsets. */
+    class Writer internal constructor(private val out: OutputStream, private var pos: Long, private var next: Long) {
+        val offsets = sortedMapOf<Long, Pair<Long, Int>>()
+
+        fun newNumber(): Long = next++
+        val nextNumber get() = next
+        val position get() = pos
+
+        fun obj(number: Long, body: String, generation: Int = 0) {
+            offsets[number] = pos to generation
+            raw("$number $generation obj\n$body\nendobj\n")
+        }
+
+        fun stream(number: Long, dict: String, data: ByteArray) {
+            offsets[number] = pos to 0
+            raw("$number 0 obj\n<< /Length ${data.size} /Filter /FlateDecode ${dict} >>\nstream\r\n")
+            out.write(data); pos += data.size
+            raw("\r\nendstream\nendobj\n")
+        }
+
+        fun raw(s: String) {
+            val b = s.toByteArray(Charsets.ISO_8859_1)
+            out.write(b); pos += b.size
+        }
+    }
+
+    fun append(structure: PdfStructure, updates: List<PageUpdate>, out: OutputStream): Appended {
+        val w = Writer(out, structure.length, structure.nextNumber)
+        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION)
+        try {
+            w.raw("\n")
+            val names = ArrayList<List<String>>()
+            val pages = HashMap<Int, List<PdfStructure.Annot>>()
+            for (u in updates) {
+                val page = structure.pages[u.page]
+                check(structure.canAppendTo(u.page)) { "page ${u.page} needs a full save" }
+                val existing = page.annots!!
+                val byName = HashMap<String, ArrayDeque<PdfStructure.Annot>>()
+                for (a in existing) if (a.ours && a.name != null) byName.getOrPut(a.name) { ArrayDeque() }.addLast(a)
+                val ours = ArrayList<PdfStructure.Annot>()
+                val pageNames = ArrayList<String>()
+                for (item in u.items) {
+                    val reused = (item as? PdfInk.Item.Keep)?.let { byName[it.name]?.removeFirstOrNull() }
+                    if (reused != null) {
+                        ours += reused; pageNames += reused.name!!
+                        continue
+                    }
+                    val stroke = when (item) {
+                        is PdfInk.Item.Keep -> item.fallback()
+                        is PdfInk.Item.New -> item.stroke
+                    }
+                    val name = PdfInk.NAME_PREFIX + UUID.randomUUID()
+                    val num = InkAnnotation.of(stroke, name, page.llx, page.ury).writeTo(w, deflater)
+                    ours += PdfStructure.Annot(PdfStructure.Ref(num, 0), name, true)
+                    pageNames += name
+                }
+                // Other apps' annotations first, then ours in z-order (as PdfInk.write).
+                val updated = existing.filter { !it.ours } + ours
+                val ref = page.annotsRef!!
+                w.obj(ref.number, updated.joinToString(" ", "[", "]") { it.ref.toString() }, ref.generation)
+                names += pageNames
+                pages[u.page] = updated
+            }
+            val size = maxOf(w.nextNumber, (w.offsets.lastKey() ?: 0L) + 1)
+            val xref = w.position
+            val sb = StringBuilder("xref\n")
+            // Subsections of consecutive object numbers.
+            val entries = w.offsets.entries.toList()
+            var i = 0
+            while (i < entries.size) {
+                var j = i
+                while (j + 1 < entries.size && entries[j + 1].key == entries[j].key + 1) j++
+                sb.append(entries[i].key).append(' ').append(j - i + 1).append('\n')
+                for (k in i..j) sb.append(String.format(java.util.Locale.US, "%010d %05d n\r\n", entries[k].value.first, entries[k].value.second))
+                i = j + 1
+            }
+            sb.append("trailer\n<< /Size ").append(size).append(" /Root ").append(structure.root)
+            structure.info?.let { sb.append(" /Info ").append(it) }
+            structure.firstId?.let { id -> sb.append(" /ID [<").append(hex(id)).append("> <").append(hex(newId())).append(">]") }
+            sb.append(" /Prev ").append(structure.startXref).append(" >>\nstartxref\n").append(xref).append("\n%%EOF\n")
+            w.raw(sb.toString())
+            out.flush()
+            return Appended(names, pages, xref, size, w.position)
+        } finally {
+            deflater.end()
+        }
+    }
+
+    private fun newId() = ByteArray(16).also { SecureRandom().nextBytes(it) }
+
+    private fun hex(b: ByteArray) = b.joinToString("") { "%02X".format(it) }
+}

@@ -194,6 +194,9 @@ class InkCanvasView(
     })
 
     private val boundsCache = IdentityHashMap<Stroke, Box>()
+    private var lastViewportChangeMs = 0L
+    /** Committed strokes as display lists per band of half a page width. */
+    private val bands = StrokeBands(renderer, viewport.pageWidth / 2f, ::boundsOf) { it in erasedInGesture || (dragging && it in selection) }
     private var lastButtonState = 0
 
     init {
@@ -210,6 +213,7 @@ class InkCanvasView(
         history.listener = {
             val live = identitySet().apply { addAll(history.items) }
             boundsCache.keys.retainAll(live)
+            bands.sync(history.items)
             if (selection.retainAll(live)) onSelectionChanged?.invoke(selection.size)
             invalidateLayers()
             onHistoryChanged?.invoke(history.canUndo, history.canRedo)
@@ -349,6 +353,7 @@ class InkCanvasView(
     }
 
     private fun onViewportChanged() {
+        lastViewportChangeMs = SystemClock.uptimeMillis()
         viewport.docToViewValues(matrixValues)
         docToView.setValues(matrixValues)
         docToView.invert(viewToDoc)
@@ -534,6 +539,7 @@ class InkCanvasView(
             Mode.MOVE -> {
                 if (!dragging) {
                     dragging = true
+                    bands.markDirty(selection)
                     committed.invalidate() // hides the selection there; the overlay draws it moving
                 }
                 dragDx = (x - startViewX) / viewport.scale
@@ -588,7 +594,7 @@ class InkCanvasView(
         removeCallbacks(holdRunnable)
         if (activePointerId == INVALID) return
         when (mode) {
-            Mode.ERASE -> erasedInGesture.clear()
+            Mode.ERASE -> { bands.markDirty(erasedInGesture); erasedInGesture.clear(); committed.invalidate() }
             Mode.INK, Mode.LINE -> abandonDrawing()
             else -> Unit
         }
@@ -613,7 +619,10 @@ class InkCanvasView(
         lasso.clear()
         dragging = false
         dragDx = 0f; dragDy = 0f
-        if (wasDragging) committed.invalidate()
+        if (wasDragging) {
+            bands.markDirty(selection)
+            committed.invalidate()
+        }
         overlay.invalidate()
     }
 
@@ -677,6 +686,7 @@ class InkCanvasView(
             else stroke.shape.computeCoverageIsGreaterThan(parallelogram!!, 0f)
             if (touches) {
                 erasedInGesture.add(stroke)
+                bands.markDirty(listOf(stroke))
                 hit = true
             }
         }
@@ -756,9 +766,21 @@ class InkCanvasView(
         override fun onDraw(canvas: Canvas) {
             canvasBackground?.draw(canvas, viewport, width.toFloat(), height.toFloat())
                 ?: backgroundRenderer.draw(canvas, viewport, pageBackground, unitsPerMm, width.toFloat(), height.toFloat())
+            // Only strokes in view: a long notebook has thousands on other pages.
+            val left = viewport.toDocX(0f); val right = viewport.toDocX(width.toFloat())
+            val top = viewport.toDocY(0f); val bottom = viewport.toDocY(height.toFloat())
+            if (canvas.isHardwareAccelerated) {
+                val settled = SystemClock.uptimeMillis() - lastViewportChangeMs >= TILE_SETTLE_MS
+                val stale = bands.draw(canvas, docToView, viewport.scale, viewport.fitScale * MAX_TILE_ZOOM, settled, left, top, right, bottom)
+                // Tiles shown scaled while zooming: redraw them sharp once the view is still.
+                if (stale) postInvalidateDelayed(TILE_SETTLE_MS)
+                return
+            }
             canvas.save()
             canvas.concat(docToView)
             for (stroke in history.items) {
+                val b = boundsOf(stroke) ?: continue
+                if (b.xMax < left || b.xMin > right || b.yMax < top || b.yMin > bottom) continue
                 if (stroke in erasedInGesture) continue
                 if (dragging && stroke in selection) continue
                 renderer.draw(canvas, stroke, docToView)
@@ -868,6 +890,9 @@ class InkCanvasView(
         private const val PEN_NEARBY_GRACE_MS = 300L
         private const val LATE_BUTTON_MS = 250L
         private const val BRUSH_EPSILON_PX = 0.1f
+        /** Above this zoom (relative to fit width) strokes are drawn directly instead of via tiles. */
+        private const val MAX_TILE_ZOOM = 2.5f
+        private const val TILE_SETTLE_MS = 200L
         private const val HOLD_TO_STRAIGHTEN_MS = 400L
         private const val HOLD_TOLERANCE_PX = 12f
         private const val MIN_LINE_LENGTH_PX = 40f

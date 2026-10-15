@@ -44,19 +44,26 @@ class FileVaultFs(root: File) : VaultFs {
 
     override fun readBytes(path: String): ByteArray = resolve(path).readBytes()
 
-    override fun writeAtomic(path: String, bytes: ByteArray) {
+    override fun sha256(path: String): String = resolve(path).inputStream().use { FileVersion.sha256(it) }
+
+    override fun writeAtomic(path: String, write: (java.io.OutputStream) -> Unit) {
         val target = resolve(path)
         val dir = target.parentFile ?: throw IOException("No parent folder for $path")
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Cannot create folder ${dir.path}")
         val temp = File(dir, VaultFs.tempNameFor(target.name))
         try {
-            FileOutputStream(temp).use { out ->
-                out.write(bytes)
-                out.flush()
-                out.fd.sync()
+            FileOutputStream(temp).use { file ->
+                val buffered = java.io.BufferedOutputStream(file, 64 * 1024)
+                // Writers (e.g. PdfBox) may close the stream; the file must stay open for fsync.
+                write(object : java.io.FilterOutputStream(buffered) {
+                    override fun write(b: ByteArray, off: Int, len: Int) = buffered.write(b, off, len)
+                    override fun close() = flush()
+                })
+                buffered.flush()
+                file.fd.sync()
             }
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } catch (e: Exception) {
+        } catch (e: Throwable) { // also OutOfMemoryError: never leave a half-written temp file
             temp.delete()
             throw e
         }

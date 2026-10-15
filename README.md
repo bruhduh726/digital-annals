@@ -47,7 +47,7 @@ ordinary files in one vault folder, synced two-way with Nextcloud by the app its
 git clone https://github.com/bruhduh726/inknotes.git
 cd inknotes
 powershell -ExecutionPolicy Bypass -File tools\setup-windows.ps1
-.\gradlew installDebug
+.\gradlew installRelease
 ```
 
 The setup script installs JDK 21 and the Android SDK into your user folders (no admin rights),
@@ -58,6 +58,9 @@ options, then turn on *USB debugging* and accept the computer's key when you con
 The debug signing key is committed (`app/signing/`), so a build from any computer installs over
 the existing app and keeps its settings and Nextcloud login.
 
+Install the **release** build for daily use: it is shrunk (~5 MB instead of ~80 MB) and much faster
+than a debug build. Both are signed with the same key, so either installs over the other.
+
 Unit tests: `.\gradlew testDebugUnitTest`
 
 ### Versions
@@ -65,6 +68,22 @@ Unit tests: `.\gradlew testDebugUnitTest`
 JDK 21 (Temurin), Android Gradle Plugin 8.13.2, Gradle 8.14.3 (wrapper), Kotlin 2.2.21,
 compileSdk/targetSdk 36, minSdk 31, `androidx.ink` 1.0.0, Compose BOM 2025.12.01, OkHttp 4.12,
 commonmark-java 0.30.
+
+## Performance and safety notes
+
+- **Saving a notebook** appends an incremental update to the PDF without parsing it again
+  (`pdf/PdfAppend`): new strokes plus the changed pages' annotation lists, written to a temp file
+  that atomically replaces the PDF. Unchanged strokes are recognised by their annotation name
+  (`/NM`), so a save costs the same for 50 or 50,000 strokes (~50-200 ms on the tablet). PdfBox
+  writes only when the structure needs it (first save of an older page, conflict copies, adding or
+  deleting pages, PDFs with cross-reference streams).
+- **Opening** parses the PDF once (PdfBox 2.0 parses every object up front) and decodes the strokes
+  on all cores. Stroke centre lines (`/InkList`) are simplified to 0.1 pt, which makes files ~30 %
+  smaller and faster to parse; the exact stroke data is stored separately and is never simplified.
+- **Drawing** keeps the committed strokes in bitmap tiles per band of the page (`canvas/StrokeBands`),
+  so panning is as fast as on an empty page; only bands near the view keep a tile.
+- **Sync** after autosaves waits until writing pauses (2 min); leaving the page uploads at once.
+- `app/src/test/.../tools/StressFileTool` builds a large notebook for measurements.
 
 ## Layout
 

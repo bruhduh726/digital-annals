@@ -24,16 +24,25 @@ android {
         applicationId = "cz.inknotes"
         minSdk = 31
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.4-m4"
+        versionCode = 5
+        versionName = "0.5"
         ndk { abiFilters += "arm64-v8a" }
     }
 
     buildTypes {
+        // The build to use: shrunk, optimized and not debuggable (much faster), signed with the
+        // same key as debug builds so either installs over the other.
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("debug")
         }
+    }
+    // PdfBox-Android ships fonts, font metrics and CJK character maps for drawing text. InkNotes
+    // never draws or measures text with PdfBox (pages are rendered by Android's PdfRenderer).
+    androidResources {
+        ignoreAssetsPatterns += listOf("!<dir>cmap", "!<dir>ttf", "!<dir>afm", "!<dir>unicode")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -44,13 +53,16 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
         // Small like the tablet's app heap (512 MB), so memory regressions show up in tests.
-        unitTests.all { it.maxHeapSize = "256m" }
+        unitTests.all { it.maxHeapSize = System.getenv("TEST_HEAP") ?: "256m" }
     }
 }
 
 kotlin {
     compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 }
+
+// BouncyCastle (~10 MB) is only needed for certificate-encrypted PDFs, which are not supported.
+configurations.configureEach { exclude(group = "org.bouncycastle") }
 
 dependencies {
     implementation(libs.androidx.core.ktx)

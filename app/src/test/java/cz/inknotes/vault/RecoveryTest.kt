@@ -39,12 +39,12 @@ class RecoveryTest {
         val otherPage = Recovery.PageStroke(1, stroke(1f))
         val otherColor = Recovery.PageStroke(0, stroke(1f, "#ff1e4fd8"))
         val rescued = listOf(saved, lost, otherPage, otherColor)
-        assertEquals(listOf(lost, otherPage, otherColor), Recovery.missing(rescued, listOf(savedAgain)))
+        assertEquals(listOf(lost, otherPage, otherColor), Recovery.missing(rescued, listOf(savedAgain).map(Recovery::key)))
     }
 
     @Test
     fun duplicatesAreMatchedOneToOne() {
         val s = Recovery.PageStroke(0, stroke(1f))
-        assertEquals(listOf(s), Recovery.missing(listOf(s, s), listOf(s)))
+        assertEquals(listOf(s), Recovery.missing(listOf(s, s), listOf(Recovery.key(s))))
     }
 }

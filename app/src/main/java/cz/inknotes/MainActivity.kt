@@ -32,9 +32,14 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             MaterialTheme(colorScheme = lightColorScheme()) {
-                AppRoot(onImmersiveChanged = ::setCanvasImmersive)
+                AppRoot(onImmersiveChanged = ::setCanvasImmersive, openRequest = intent?.getStringExtra(EXTRA_OPEN))
             }
         }
+    }
+
+    companion object {
+        /** Vault-relative path of a note or PDF to open at start (`am start -e cz.inknotes.OPEN <path>`). */
+        const val EXTRA_OPEN = "cz.inknotes.OPEN"
     }
 
     /** Diagnostics: some pen buttons arrive as key events instead of MotionEvent button states. */

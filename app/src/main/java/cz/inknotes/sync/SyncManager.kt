@@ -50,6 +50,33 @@ object SyncManager {
         if (scoped.isNotEmpty()) run(context, scoped.map { SyncScope.File(it) }, manual, allowMassDeletion = false)
     }
 
+    private val deferred = LinkedHashSet<String>()
+    private var deferredJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * Uploads [paths] once saving has paused for [delayMs] (autosaves while writing would
+     * otherwise upload the whole document every half minute). [flushDeferred] uploads at once.
+     */
+    fun syncFilesSoon(context: Context, paths: List<String>, delayMs: Long = DEFERRED_SYNC_MS) {
+        val app = context.applicationContext
+        synchronized(deferred) {
+            deferred += paths
+            deferredJob?.cancel()
+            deferredJob = AppScope.launch {
+                kotlinx.coroutines.delay(delayMs)
+                flushDeferred(app)
+            }
+        }
+    }
+
+    fun flushDeferred(context: Context) {
+        val paths = synchronized(deferred) {
+            deferredJob = null
+            deferred.toList().also { deferred.clear() }
+        }
+        if (paths.isNotEmpty()) syncFiles(context, paths)
+    }
+
     fun dismissPendingDeletion() = _status.update { it.copy(pendingDeletion = null) }
 
     private fun run(context: Context, scopes: List<SyncScope>, manual: Boolean, allowMassDeletion: Boolean) {
@@ -111,4 +138,5 @@ object SyncManager {
     }
 
     private const val TAG = "InkNotes"
+    private const val DEFERRED_SYNC_MS = 120_000L
 }

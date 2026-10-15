@@ -26,7 +26,13 @@ interface VaultFs {
      * Writes via a hidden temp file in the same folder, fsync and rename, so sync never sees a
      * half-written file.
      */
-    fun writeAtomic(path: String, bytes: ByteArray)
+    fun writeAtomic(path: String, bytes: ByteArray) = writeAtomic(path) { it.write(bytes) }
+
+    /** Like [writeAtomic], with the content streamed by [write] (large files need no byte array). */
+    fun writeAtomic(path: String, write: (java.io.OutputStream) -> Unit)
+
+    /** SHA-256 of the file's content (hex). */
+    fun sha256(path: String): String = FileVersion.sha256(readBytes(path))
 
     /** Renames within the vault; fails if [to] exists. */
     fun rename(from: String, to: String)

@@ -35,14 +35,28 @@ private sealed interface Screen {
 }
 
 @Composable
-fun AppRoot(onImmersiveChanged: (Boolean) -> Unit) {
+fun AppRoot(onImmersiveChanged: (Boolean) -> Unit, openRequest: String? = null) {
     val context = LocalContext.current
     val prefs = remember { AppPrefs(context) }
     val thumbnails = remember { Thumbnails(context.applicationContext) }
     var vaultPath by remember { mutableStateOf(prefs.vaultPath) }
     val fs = remember(vaultPath) { vaultPath?.let { FileVaultFs(File(it)) } }
     val vaultUsable = fs != null && Environment.isExternalStorageManager() && File(vaultPath!!).isDirectory
-    var screen by remember { mutableStateOf<Screen>(if (vaultUsable) Screen.Home else Screen.Setup) }
+    var screen by remember {
+        // A document requested at start (validated: an existing note or PDF inside the vault).
+        val requested = openRequest?.takeIf { p ->
+            vaultUsable && !p.startsWith("/") && p.split('/').none { it == ".." } &&
+                (isPdf(p) || p.endsWith(".md", ignoreCase = true)) && fs!!.exists(p)
+        }
+        mutableStateOf<Screen>(
+            when {
+                !vaultUsable -> Screen.Setup
+                requested == null -> Screen.Home
+                isPdf(requested) -> Screen.Notebook(requested)
+                else -> Screen.Note(requested)
+            },
+        )
+    }
     var tab by remember { mutableStateOf(HomeTab.NOTES) }
     var notesDir by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<GalleryMessage?>(null) }

@@ -74,8 +74,12 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
 
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
 
-    fun syncAfter(r: DocumentStore.SaveResult?) {
-        if (r != null && SyncPrefs(context).autoAfterSave) SyncManager.syncFiles(context, listOf(r.path))
+    /** Uploads after a save: at once, or ([immediate] false, autosaves) when writing pauses. */
+    fun syncAfter(r: DocumentStore.SaveResult?, immediate: Boolean = true) {
+        if (!SyncPrefs(context).autoAfterSave) return
+        if (!immediate) { r?.let { SyncManager.syncFilesSoon(context, listOf(it.path)) }; return }
+        SyncManager.flushDeferred(context)
+        r?.let { SyncManager.syncFiles(context, listOf(it.path)) }
     }
 
     /** Shows freshly opened content: pages, strokes, scroll limits. */
@@ -96,9 +100,12 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         tools.saveState = SaveState.SAVED
     }
 
-    fun save(then: (Result<DocumentStore.SaveResult?>) -> Unit = {}) {
+    fun save(immediateSync: Boolean = true, then: (Result<DocumentStore.SaveResult?>) -> Unit = {}) {
         val v = canvas
-        if (v == null || opened == null || !session.dirty) { then(Result.success(null)); return }
+        if (v == null || opened == null || !session.dirty) {
+            if (immediateSync) syncAfter(null)
+            then(Result.success(null)); return
+        }
         val strokes = v.strokesSnapshot()
         val key = session.path
         val pending = pendingRecovery
@@ -129,7 +136,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                     session.dirty -> SaveState.UNSAVED
                     else -> SaveState.SAVED
                 }
-                syncAfter(r)
+                syncAfter(r, immediateSync)
                 then(result)
             }
         }
@@ -194,7 +201,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
     LaunchedEffect(tools.editCount) {
         if (tools.editCount == 0) return@LaunchedEffect
         delay(AUTOSAVE_MS)
-        if (canvas?.isDrawing == false && !busy && !closing) save()
+        if (canvas?.isDrawing == false && !busy && !closing) save(immediateSync = false)
     }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -300,7 +307,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                             } else {
                                 v.addStrokes(list)
                                 pendingRecovery = offer.path
-                                toast("Restored ${list.size} strokes")
+                                toast(if (list.size == 1) "Restored 1 stroke" else "Restored ${list.size} strokes")
                                 save()
                             }
                         }.onFailure { toast("Restoring failed: ${it.message}") }

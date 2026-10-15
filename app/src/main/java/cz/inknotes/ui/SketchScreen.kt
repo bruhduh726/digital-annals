@@ -50,9 +50,12 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
 
     /** Saves if needed on the app-wide IO scope (survives leaving this screen). */
-    fun save(then: (Result<DocumentStore.SaveResult?>) -> Unit = {}) {
+    fun save(immediateSync: Boolean = true, then: (Result<DocumentStore.SaveResult?>) -> Unit = {}) {
         val v = canvas
-        if (v == null || !loaded || !session.dirty) { then(Result.success(null)); return }
+        if (v == null || !loaded || !session.dirty) {
+            if (immediateSync && SyncPrefs(context).autoAfterSave) SyncManager.flushDeferred(context)
+            then(Result.success(null)); return
+        }
         val strokes = v.strokesSnapshot()
         val bg = background
         val options = appPrefs.svgOptions
@@ -84,7 +87,11 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
                     session.dirty -> SaveState.UNSAVED
                     else -> SaveState.SAVED
                 }
-                if (r != null && SyncPrefs(context).autoAfterSave) SyncManager.syncFiles(context, listOf(r.path))
+                if (SyncPrefs(context).autoAfterSave) {
+                    // Autosaves upload when writing pauses; other saves (and anything deferred) at once.
+                    if (!immediateSync) r?.let { SyncManager.syncFilesSoon(context, listOf(it.path)) }
+                    else { SyncManager.flushDeferred(context); r?.let { SyncManager.syncFiles(context, listOf(it.path)) } }
+                }
                 then(result)
             }
         }
@@ -133,7 +140,7 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
     LaunchedEffect(tools.editCount) {
         if (tools.editCount == 0 || !loaded) return@LaunchedEffect
         delay(AUTOSAVE_MS)
-        if (canvas?.isDrawing == false && !closing) save()
+        if (canvas?.isDrawing == false && !closing) save(immediateSync = false)
     }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -206,7 +213,7 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
                 } else {
                     v.addStrokes(missing)
                     pendingRecovery = offer.path
-                    toast("Restored ${missing.size} strokes")
+                    toast(if (missing.size == 1) "Restored 1 stroke" else "Restored ${missing.size} strokes")
                     save()
                 }
             },

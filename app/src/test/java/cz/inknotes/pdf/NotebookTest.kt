@@ -88,7 +88,7 @@ class NotebookTest {
         val stroke = InkStroke(InkBrush(InkBrush.PRESSURE_PEN, "#FF000000", 1f, 0.01f), listOf(10f, 20f), listOf(10f, 20f), listOf(0L, 8L))
         val outline = floatArrayOf(10f, 9f, 20f, 19f, 20f, 21f, 10f, 11f)
         val v1 = NotebookFactory.create(NotebookFactory.Spec(pages = 3))
-        val v2 = incremental(v1) { PdfInk.write(it, 2, listOf(PdfInk.PageStroke(stroke, listOf(outline)))) }
+        val v2 = incremental(v1) { PdfInk.writeNew(it, 2, listOf(PdfInk.PageStroke(stroke, listOf(outline)))) }
         val v3 = incremental(v2) { NotebookPages.delete(it, 1) }
         PDDocument.load(v3).use { doc ->
             assertEquals(2, doc.numberOfPages)

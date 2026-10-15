@@ -56,13 +56,12 @@ class Recovery(private val dir: File) {
         const val NEW_SKETCH = "(new sketch)"
 
         /**
-         * The rescued strokes that [existing] does not already contain, so restoring never
-         * duplicates what was saved before the failure. Strokes match by page, colour, point count
-         * and first and last point (to 0.1 unit), which survives the float round trip through files.
+         * The rescued strokes that are not among [existingKeys] (see [key]), so restoring never
+         * duplicates what was saved before the failure.
          */
-        fun missing(rescued: List<PageStroke>, existing: List<PageStroke>): List<PageStroke> {
+        fun missing(rescued: List<PageStroke>, existingKeys: List<String>): List<PageStroke> {
             val have = HashMap<String, Int>()
-            for (s in existing) have.merge(key(s), 1, Int::plus)
+            for (k in existingKeys) have.merge(k, 1, Int::plus)
             return rescued.filter { s ->
                 val k = key(s)
                 val n = have[k] ?: 0
@@ -70,12 +69,20 @@ class Recovery(private val dir: File) {
             }
         }
 
-        private fun key(s: PageStroke): String {
+        fun key(s: PageStroke): String {
             val st = s.stroke
-            fun r(v: Float) = (v * 10f).roundToInt()
             val last = st.size - 1
-            return if (st.size == 0) "${s.page}|${st.brush.color}|0"
-            else "${s.page}|${st.brush.color}|${st.size}|${r(st.x[0])},${r(st.y[0])}|${r(st.x[last])},${r(st.y[last])}"
+            return if (st.size == 0) key(s.page, st.brush.color, 0, 0f, 0f, 0f, 0f)
+            else key(s.page, st.brush.color, st.size, st.x[0], st.y[0], st.x[last], st.y[last])
+        }
+
+        /**
+         * Identifies a stroke by page, colour, point count and first and last point (to 0.1 unit),
+         * which survives the float round trip through files.
+         */
+        fun key(page: Int, color: String, size: Int, x0: Float, y0: Float, x1: Float, y1: Float): String {
+            fun r(v: Float) = (v * 10f).roundToInt()
+            return if (size == 0) "$page|$color|0" else "$page|$color|$size|${r(x0)},${r(y0)}|${r(x1)},${r(y1)}"
         }
     }
 }

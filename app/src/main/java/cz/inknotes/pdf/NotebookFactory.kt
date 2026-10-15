@@ -121,6 +121,8 @@ object NotebookPages {
             }
             template.getItem(COSName.RESOURCES)?.let { page.cosObject.setItem(COSName.RESOURCES, it) }
         }
+        // An empty annotation list as its own object, so the first stroke can be appended (PdfAppend).
+        page.cosObject.setItem(COSName.ANNOTS, com.tom_roush.pdfbox.cos.COSObject(COSArray()))
         doc.pages.insertAfter(page, ref)
         markChain(doc, page.cosObject)
         return page
