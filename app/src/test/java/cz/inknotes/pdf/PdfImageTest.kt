@@ -14,7 +14,8 @@ import java.io.ByteArrayOutputStream
 
 class PdfImageTest {
 
-    private fun image(x: Float, y: Float, w: Float, h: Float, jpeg: ByteArray = JPEG1) = PdfImage.PlacedImage(x, y, w, h, jpeg)
+    private fun image(x: Float, y: Float, w: Float, h: Float, jpeg: ByteArray = JPEG1, rotation: Float = 0f) =
+        PdfImage.PlacedImage(x, y, w, h, rotation, jpeg)
 
     private fun stroke(k: Int) = InkStroke(
         brush = InkBrush(InkBrush.PRESSURE_PEN, "#FF1E4FD8", 1.5f, 0.02f),
@@ -64,6 +65,23 @@ class PdfImageTest {
             assertEquals(100f, r.width, 0.01f); assertEquals(50f, r.height, 0.01f)
             assertArrayEquals(img.jpeg, r.jpeg)
             assertTrue(PdfImage.read(doc, 1).isEmpty())
+        }
+    }
+
+    @Test
+    fun roundTripsRotationAndKeepsCentreFixed() {
+        val angle = Math.toRadians(37.0).toFloat()
+        val img = image(10f, 20f, 100f, 50f, rotation = angle)
+        val v1 = saveIncremental(notebook()) { PdfImage.write(it, 0, listOf(img)) }
+        strictlyValid(v1)
+        PDDocument.load(v1).use { doc ->
+            val r = PdfImage.read(doc, 0).single()
+            assertEquals(angle, r.rotation, 1e-4f)
+            assertEquals(100f, r.width, 0.01f); assertEquals(50f, r.height, 0.01f)
+            // The centre (not the pre-rotation top-left) is what the rotated box's Rect anchors on.
+            assertEquals(img.x + img.width / 2f, r.x + r.width / 2f, 0.01f)
+            assertEquals(img.y + img.height / 2f, r.y + r.height / 2f, 0.01f)
+            assertArrayEquals(img.jpeg, r.jpeg)
         }
     }
 

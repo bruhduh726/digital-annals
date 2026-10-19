@@ -36,7 +36,9 @@ import cz.inknotes.model.LineAngle
 import java.util.Collections
 import java.util.IdentityHashMap
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 
 /**
  * Drawing surface, bottom to top:
@@ -70,6 +72,9 @@ class InkCanvasView(
     enum class Tool { PEN, LINE, ERASER, SELECT }
 
     private enum class Mode { NONE, INK, LINE, ERASE, LASSO, MOVE, RESIZE, ROTATE, IMAGE_DRAG }
+
+    /** Whether an active RESIZE/ROTATE gesture is reshaping the stroke [selection] or [selectedImage]. */
+    private enum class HandleTarget { NONE, STROKES, IMAGE }
 
     /** A handle on the selection's bounding box, or [NONE] (not touching one). */
     private enum class Handle { NONE, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, ROTATE }
@@ -184,6 +189,7 @@ class InkCanvasView(
     private var dragDx = 0f
     private var dragDy = 0f
     private var grabbedHandle = Handle.NONE
+    private var handleTarget = HandleTarget.NONE
 
     // IMAGE_DRAG (reuses dragging/dragDx/dragDy above, modes are mutually exclusive)
     private var selectedImage: PlacedImage? = null
@@ -379,7 +385,63 @@ class InkCanvasView(
 
     /** The topmost placed image under this document point, or null. */
     private fun imageAt(docX: Float, docY: Float): PlacedImage? =
-        images.items.asReversed().firstOrNull { docX in it.x..(it.x + it.width) && docY in it.y..(it.y + it.height) }
+        images.items.asReversed().firstOrNull { pointInImage(docX, docY, it) }
+
+    private fun pointInImage(docX: Float, docY: Float, img: PlacedImage): Boolean {
+        if (img.rotation == 0f) return docX in img.x..(img.x + img.width) && docY in img.y..(img.y + img.height)
+        // Undo the rotation around the image's centre, then test against its local axis-aligned box.
+        val dx = docX - img.centerX; val dy = docY - img.centerY
+        val c = cos(-img.rotation); val s = sin(-img.rotation)
+        val lx = dx * c - dy * s; val ly = dx * s + dy * c
+        return lx in -img.width / 2f..img.width / 2f && ly in -img.height / 2f..img.height / 2f
+    }
+
+    /** The image's 4 corners (top-left, top-right, bottom-right, bottom-left) in document space. */
+    private fun imageCorners(img: PlacedImage): Array<Pair<Float, Float>> {
+        val hw = img.width / 2f; val hh = img.height / 2f
+        val c = cos(img.rotation); val s = sin(img.rotation)
+        val cx = img.centerX; val cy = img.centerY
+        fun place(lx: Float, ly: Float) = (cx + lx * c - ly * s) to (cy + lx * s + ly * c)
+        return arrayOf(place(-hw, -hh), place(hw, -hh), place(hw, hh), place(-hw, hh))
+    }
+
+    /** True if [img]'s (rotated) bounding box overlaps the given document-space rectangle. */
+    private fun imageIntersects(img: PlacedImage, left: Float, top: Float, right: Float, bottom: Float): Boolean {
+        if (img.rotation == 0f) {
+            return img.x + img.width >= left && img.x <= right && img.y + img.height >= top && img.y <= bottom
+        }
+        val corners = imageCorners(img)
+        val minX = corners.minOf { it.first }; val maxX = corners.maxOf { it.first }
+        val minY = corners.minOf { it.second }; val maxY = corners.maxOf { it.second }
+        return maxX >= left && minX <= right && maxY >= top && minY <= bottom
+    }
+
+    /** The corner or rotate handle of the selected image at this view point, or [Handle.NONE]. */
+    private fun imageHandleAt(vx: Float, vy: Float, img: PlacedImage): Handle {
+        val tol = HANDLE_HIT_PX
+        val (tl, tr, br, bl) = imageCorners(img).map { (x, y) -> viewport.toViewX(x) to viewport.toViewY(y) }
+        val corners = listOf(Handle.TOP_LEFT to tl, Handle.TOP_RIGHT to tr, Handle.BOTTOM_RIGHT to br, Handle.BOTTOM_LEFT to bl)
+        for ((h, p) in corners) if (hypot(vx - p.first, vy - p.second) <= tol) return h
+        // Rotate handle: offset from the (rotated) top edge's midpoint, along the box's own "up" direction.
+        val c = cos(img.rotation); val s = sin(img.rotation)
+        val midTopX = (tl.first + tr.first) / 2f; val midTopY = (tl.second + tr.second) / 2f
+        val rotX = midTopX + s * ROTATE_HANDLE_OFFSET_PX; val rotY = midTopY - c * ROTATE_HANDLE_OFFSET_PX
+        return if (hypot(vx - rotX, vy - rotY) <= tol) Handle.ROTATE else Handle.NONE
+    }
+
+    /** The fixed point a resize keeps in place for an image: the corner opposite the one grabbed. */
+    private fun imageAnchorFor(handle: Handle, img: PlacedImage): Pair<Float, Float> {
+        val hw = img.width / 2f; val hh = img.height / 2f
+        val (lx, ly) = when (handle) {
+            Handle.TOP_LEFT -> hw to hh
+            Handle.TOP_RIGHT -> -hw to hh
+            Handle.BOTTOM_LEFT -> hw to -hh
+            Handle.BOTTOM_RIGHT -> -hw to -hh
+            else -> 0f to 0f
+        }
+        val c = cos(img.rotation); val s = sin(img.rotation)
+        return (img.centerX + lx * c - ly * s) to (img.centerY + lx * s + ly * c)
+    }
 
     /** Adds an offset copy of the selection on top and selects the copy, ready to be dragged. */
     /** Adds strokes in one undoable step (e.g. restored from a rescue copy). */
@@ -545,7 +607,14 @@ class InkCanvasView(
         pressureSum = 0f; pressureCount = 0
         recordPressure(event.getPressure(index))
 
-        val handle = if (selection.isNotEmpty()) handleAt(startViewX, startViewY) else Handle.NONE
+        val selectedImg = selectedImage
+        val handle: Handle
+        val target: HandleTarget
+        when {
+            selection.isNotEmpty() -> { handle = handleAt(startViewX, startViewY); target = HandleTarget.STROKES }
+            selectedImg != null -> { handle = imageHandleAt(startViewX, startViewY, selectedImg); target = HandleTarget.IMAGE }
+            else -> { handle = Handle.NONE; target = HandleTarget.NONE }
+        }
         val hitImage = if (tool == Tool.SELECT && handle == Handle.NONE && !(selection.isNotEmpty() && selectionHit(startViewX, startViewY))) {
             imageAt(viewport.toDocX(startViewX), viewport.toDocY(startViewY))
         } else null
@@ -560,13 +629,14 @@ class InkCanvasView(
             else -> Mode.INK
         }
         grabbedHandle = handle
+        handleTarget = if (handle != Handle.NONE) target else HandleTarget.NONE
         draggedImage = hitImage
         startMode(newMode, event)
     }
 
     private fun startMode(newMode: Mode, event: MotionEvent?) {
         if (newMode != Mode.MOVE && newMode != Mode.RESIZE && newMode != Mode.ROTATE) clearSelection()
-        if (newMode != Mode.IMAGE_DRAG) clearImageSelection()
+        if (newMode != Mode.IMAGE_DRAG && newMode != Mode.RESIZE && newMode != Mode.ROTATE) clearImageSelection()
         mode = newMode
         when (newMode) {
             Mode.ERASE -> {
@@ -590,8 +660,11 @@ class InkCanvasView(
                 dragDx = 0f; dragDy = 0f
             }
             Mode.RESIZE -> {
-                val r = selectionBounds(selectionRect) ?: return
-                val (ax, ay) = anchorFor(grabbedHandle, r)
+                val (ax, ay) = if (handleTarget == HandleTarget.IMAGE) {
+                    imageAnchorFor(grabbedHandle, selectedImage ?: return)
+                } else {
+                    anchorFor(grabbedHandle, selectionBounds(selectionRect) ?: return)
+                }
                 resizeAnchorX = ax; resizeAnchorY = ay
                 val sx = viewport.toDocX(startViewX); val sy = viewport.toDocY(startViewY)
                 resizeInitialDist = hypot(sx - ax, sy - ay).coerceAtLeast(MIN_HANDLE_DIST)
@@ -600,8 +673,13 @@ class InkCanvasView(
                 committed.invalidate()
             }
             Mode.ROTATE -> {
-                val r = selectionBounds(selectionRect) ?: return
-                rotateCenterX = (r.left + r.right) / 2f; rotateCenterY = (r.top + r.bottom) / 2f
+                if (handleTarget == HandleTarget.IMAGE) {
+                    val img = selectedImage ?: return
+                    rotateCenterX = img.centerX; rotateCenterY = img.centerY
+                } else {
+                    val r = selectionBounds(selectionRect) ?: return
+                    rotateCenterX = (r.left + r.right) / 2f; rotateCenterY = (r.top + r.bottom) / 2f
+                }
                 val sx = viewport.toDocX(startViewX); val sy = viewport.toDocY(startViewY)
                 rotateInitialAngle = atan2(sy - rotateCenterY, sx - rotateCenterX)
                 rotateDelta = 0f
@@ -761,7 +839,7 @@ class InkCanvasView(
 
     private fun resetGesture() {
         val wasTransforming = transformingSelection
-        val wasDraggingImage = mode == Mode.IMAGE_DRAG && dragging
+        val wasTransformingImage = transformingImage
         mode = Mode.NONE
         activePointerId = INVALID
         activeStrokeId = null
@@ -773,12 +851,13 @@ class InkCanvasView(
         resizeFactor = 1f
         rotateDelta = 0f
         grabbedHandle = Handle.NONE
+        handleTarget = HandleTarget.NONE
         draggedImage = null
         if (wasTransforming) {
             bands.markDirty(selection)
             committed.invalidate()
         }
-        if (wasDraggingImage) committed.invalidate()
+        if (wasTransformingImage) committed.invalidate()
         overlay.invalidate()
     }
 
@@ -905,13 +984,28 @@ class InkCanvasView(
     private fun finishResize() {
         if (kotlin.math.abs(resizeFactor - 1f) < 1e-4f) return
         val f = resizeFactor; val ax = resizeAnchorX; val ay = resizeAnchorY
-        replaceSelection { StrokeOps.scale(it, f, ax, ay) }
+        if (handleTarget == HandleTarget.IMAGE) {
+            val img = selectedImage ?: return
+            val scaled = img.scaledBy(f, ax, ay)
+            // Set before replace(): see the comment in finishImageDrag().
+            selectedImage = scaled
+            images.replace(mapOf(img to scaled))
+        } else {
+            replaceSelection { StrokeOps.scale(it, f, ax, ay) }
+        }
     }
 
     private fun finishRotate() {
         if (kotlin.math.abs(rotateDelta) < 1e-4f) return
         val d = rotateDelta; val cx = rotateCenterX; val cy = rotateCenterY
-        replaceSelection { StrokeOps.rotate(it, d, cx, cy) }
+        if (handleTarget == HandleTarget.IMAGE) {
+            val img = selectedImage ?: return
+            val rotated = img.rotatedBy(d, cx, cy)
+            selectedImage = rotated
+            images.replace(mapOf(img to rotated))
+        } else {
+            replaceSelection { StrokeOps.rotate(it, d, cx, cy) }
+        }
     }
 
     /** Selection bounds in document coordinates, or null without a selection. */
@@ -936,7 +1030,11 @@ class InkCanvasView(
 
     /** True while the selection is being moved, resized or rotated (hidden from the normal draw). */
     private val transformingSelection: Boolean
-        get() = (mode == Mode.MOVE && dragging) || mode == Mode.RESIZE || mode == Mode.ROTATE
+        get() = (mode == Mode.MOVE && dragging) || (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.STROKES
+
+    /** True while the selected image is being dragged, resized or rotated (hidden from the normal draw). */
+    private val transformingImage: Boolean
+        get() = (mode == Mode.IMAGE_DRAG && dragging) || (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.IMAGE
 
     /** The corner or rotate handle at this view point, or [Handle.NONE]. */
     private fun handleAt(vx: Float, vy: Float): Handle {
@@ -964,7 +1062,7 @@ class InkCanvasView(
     private fun currentSelectionTransform(): Matrix {
         docSpaceTransform.reset()
         when (mode) {
-            Mode.MOVE -> if (dragging) docSpaceTransform.postTranslate(dragDx, dragDy)
+            Mode.MOVE, Mode.IMAGE_DRAG -> if (dragging) docSpaceTransform.postTranslate(dragDx, dragDy)
             Mode.RESIZE -> {
                 docSpaceTransform.postTranslate(-resizeAnchorX, -resizeAnchorY)
                 docSpaceTransform.postScale(resizeFactor, resizeFactor)
@@ -1011,15 +1109,29 @@ class InkCanvasView(
         }
 
         private fun drawImages(canvas: Canvas, left: Float, top: Float, right: Float, bottom: Float) {
-            val draggingThis = mode == Mode.IMAGE_DRAG && dragging
+            val hideSelected = transformingImage
             canvas.save()
             canvas.concat(docToView)
             for (img in images.items) {
-                if (draggingThis && img === selectedImage) continue
-                if (img.x + img.width < left || img.x > right || img.y + img.height < top || img.y > bottom) continue
-                imageDst.set(img.x, img.y, img.x + img.width, img.y + img.height)
-                canvas.drawBitmap(img.bitmap, null, imageDst, imagePaint)
+                if (hideSelected && img === selectedImage) continue
+                if (!imageIntersects(img, left, top, right, bottom)) continue
+                if (img.rotation == 0f) {
+                    imageDst.set(img.x, img.y, img.x + img.width, img.y + img.height)
+                    canvas.drawBitmap(img.bitmap, null, imageDst, imagePaint)
+                } else {
+                    drawRotatedImage(canvas, img)
+                }
             }
+            canvas.restore()
+        }
+
+        /** Draws [img] rotated about its own centre; [canvas] is already in document space. */
+        private fun drawRotatedImage(canvas: Canvas, img: PlacedImage) {
+            canvas.save()
+            canvas.translate(img.centerX, img.centerY)
+            canvas.rotate(Math.toDegrees(img.rotation.toDouble()).toFloat())
+            imageDst.set(-img.width / 2f, -img.height / 2f, img.width / 2f, img.height / 2f)
+            canvas.drawBitmap(img.bitmap, null, imageDst, imagePaint)
             canvas.restore()
         }
     }
@@ -1061,10 +1173,11 @@ class InkCanvasView(
         private val cornerPoints = FloatArray(10) // 4 box corners + the rotate handle, doc space then view space
 
         override fun onDraw(canvas: Canvas) {
-            val resizingOrRotating = mode == Mode.RESIZE || mode == Mode.ROTATE
+            val resizingOrRotatingStrokes = (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.STROKES
+            val resizingOrRotatingImage = (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.IMAGE
             val movingStrokes = mode == Mode.MOVE && dragging
             val draggingImage = mode == Mode.IMAGE_DRAG && dragging
-            if (movingStrokes || resizingOrRotating || draggingImage || linePreview != null) {
+            if (movingStrokes || resizingOrRotatingStrokes || resizingOrRotatingImage || draggingImage || linePreview != null) {
                 canvas.save()
                 canvas.concat(docToView)
                 when {
@@ -1080,7 +1193,8 @@ class InkCanvasView(
                         imageDst.set(img.x + dragDx, img.y + dragDy, img.x + img.width + dragDx, img.y + img.height + dragDy)
                         canvas.drawBitmap(img.bitmap, null, imageDst, imagePaint)
                     }
-                    resizingOrRotating -> {
+                    resizingOrRotatingImage -> selectedImage?.let { drawTransformingImage(canvas, it) }
+                    resizingOrRotatingStrokes -> {
                         scratchMatrix.set(docToView)
                         scratchMatrix.preConcat(currentSelectionTransform())
                         for (stroke in history.items) {
@@ -1107,17 +1221,54 @@ class InkCanvasView(
             }
         }
 
-        /** A dashed outline around the selected image, at its current (possibly dragged) position. */
+        /** [img] scaled/rotated/moved by the live gesture, while the committed layer hides the original. */
+        private fun drawTransformingImage(canvas: Canvas, img: PlacedImage) {
+            scratchMatrix.reset()
+            scratchMatrix.postTranslate(-img.width / 2f, -img.height / 2f)
+            scratchMatrix.postRotate(Math.toDegrees(img.rotation.toDouble()).toFloat())
+            scratchMatrix.postTranslate(img.centerX, img.centerY)
+            scratchMatrix.postConcat(currentSelectionTransform())
+            canvas.save()
+            canvas.concat(scratchMatrix)
+            canvas.drawBitmap(img.bitmap, 0f, 0f, imagePaint)
+            canvas.restore()
+        }
+
+        /** A dashed outline with handles around the selected image, at its current (live) position. */
         private fun drawImageSelection(canvas: Canvas) {
             val img = selectedImage ?: return
-            val dx = if (mode == Mode.IMAGE_DRAG) dragDx else 0f
-            val dy = if (mode == Mode.IMAGE_DRAG) dragDy else 0f
-            val pad = SELECTION_PAD_PX
-            viewRect.set(
-                viewport.toViewX(img.x + dx) - pad, viewport.toViewY(img.y + dy) - pad,
-                viewport.toViewX(img.x + img.width + dx) + pad, viewport.toViewY(img.y + img.height + dy) + pad,
-            )
-            canvas.drawRect(viewRect, lassoPaint)
+            val padDoc = SELECTION_PAD_PX / viewport.scale
+            val handleOffsetDoc = ROTATE_HANDLE_OFFSET_PX / viewport.scale
+            val hw = img.width / 2f + padDoc; val hh = img.height / 2f + padDoc
+            val c = cos(img.rotation); val s = sin(img.rotation)
+            val cx = img.centerX; val cy = img.centerY
+            fun place(lx: Float, ly: Float) = (cx + lx * c - ly * s) to (cy + lx * s + ly * c)
+            val tl = place(-hw, -hh); val tr = place(hw, -hh); val br = place(hw, hh); val bl = place(-hw, hh)
+            val rot = place(0f, -hh - handleOffsetDoc)
+            cornerPoints[0] = tl.first; cornerPoints[1] = tl.second
+            cornerPoints[2] = tr.first; cornerPoints[3] = tr.second
+            cornerPoints[4] = br.first; cornerPoints[5] = br.second
+            cornerPoints[6] = bl.first; cornerPoints[7] = bl.second
+            cornerPoints[8] = rot.first; cornerPoints[9] = rot.second
+            currentSelectionTransform().mapPoints(cornerPoints)
+            fun vx(i: Int) = viewport.toViewX(cornerPoints[2 * i])
+            fun vy(i: Int) = viewport.toViewY(cornerPoints[2 * i + 1])
+
+            selectionPath.rewind()
+            selectionPath.moveTo(vx(0), vy(0))
+            selectionPath.lineTo(vx(1), vy(1)); selectionPath.lineTo(vx(2), vy(2)); selectionPath.lineTo(vx(3), vy(3))
+            selectionPath.close()
+            canvas.drawPath(selectionPath, lassoPaint)
+
+            canvas.drawLine((vx(0) + vx(1)) / 2f, (vy(0) + vy(1)) / 2f, vx(4), vy(4), handleStroke)
+            val hs = HANDLE_SIZE_PX
+            for (i in 0 until 4) {
+                viewRect.set(vx(i) - hs, vy(i) - hs, vx(i) + hs, vy(i) + hs)
+                canvas.drawRect(viewRect, handleFill)
+                canvas.drawRect(viewRect, handleStroke)
+            }
+            canvas.drawCircle(vx(4), vy(4), hs, handleFill)
+            canvas.drawCircle(vx(4), vy(4), hs, handleStroke)
         }
 
         /** The selection's (possibly moved/scaled/rotated) outline, and its drag/resize/rotate handles. */

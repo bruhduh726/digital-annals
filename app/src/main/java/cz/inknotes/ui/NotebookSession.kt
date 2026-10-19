@@ -88,7 +88,7 @@ class NotebookSession(private val fs: VaultFs, path: String) {
     private fun readImages(doc: PDDocument, pageIndex: Int, top: Float): List<PlacedImage> =
         PdfImage.read(doc, pageIndex).mapNotNull { img ->
             val bitmap = runCatching { BitmapFactory.decodeByteArray(img.jpeg, 0, img.jpeg.size) }.getOrNull() ?: return@mapNotNull null
-            PlacedImage(bitmap, img.jpeg, img.x, img.y + top, img.width, img.height)
+            PlacedImage(bitmap, img.jpeg, img.x, img.y + top, img.width, img.height, img.rotation)
         }
 
     /** Decodes stored strokes into canvas strokes, keeping page and z-order. */
@@ -271,7 +271,7 @@ class NotebookSession(private val fs: VaultFs, path: String) {
     /** The image in page-local units, with its original (never re-encoded) JPEG bytes. */
     private fun convertImage(img: PlacedImage, page: Int): PdfImage.PlacedImage {
         val top = layout.slots[page].top
-        return PdfImage.PlacedImage(img.x, img.y - top, img.width, img.height, img.jpeg)
+        return PdfImage.PlacedImage(img.x, img.y - top, img.width, img.height, img.rotation, img.jpeg)
     }
 
     private companion object {
