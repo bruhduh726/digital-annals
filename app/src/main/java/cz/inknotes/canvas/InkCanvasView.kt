@@ -35,6 +35,7 @@ import cz.inknotes.model.Lasso
 import cz.inknotes.model.LineAngle
 import java.util.Collections
 import java.util.IdentityHashMap
+import kotlin.math.atan2
 import kotlin.math.hypot
 
 /**
@@ -68,7 +69,10 @@ class InkCanvasView(
 
     enum class Tool { PEN, LINE, ERASER, SELECT }
 
-    private enum class Mode { NONE, INK, LINE, ERASE, LASSO, MOVE }
+    private enum class Mode { NONE, INK, LINE, ERASE, LASSO, MOVE, RESIZE, ROTATE }
+
+    /** A handle on the selection's bounding box, or [NONE] (not touching one). */
+    private enum class Handle { NONE, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, ROTATE }
 
     var tool = Tool.PEN
         set(value) {
@@ -116,6 +120,9 @@ class InkCanvasView(
 
     /** Called after every pan or zoom (e.g. to update a page indicator). */
     var onViewportChanged: (() -> Unit)? = null
+
+    /** A finger tapped the background (not a drag/pinch/double-tap); e.g. collapse the toolbar. */
+    var onBackgroundTap: (() -> Unit)? = null
 
     private val renderer = CanvasStrokeRenderer.create()
     private val brushFamily = StockBrushes.pressurePen()
@@ -167,6 +174,20 @@ class InkCanvasView(
     private var dragging = false
     private var dragDx = 0f
     private var dragDy = 0f
+    private var grabbedHandle = Handle.NONE
+
+    // RESIZE (uniform scale from a corner handle, anchored at the opposite corner)
+    private var resizeAnchorX = 0f
+    private var resizeAnchorY = 0f
+    private var resizeInitialDist = 1f
+    private var resizeFactor = 1f
+
+    // ROTATE (around the selection's centre)
+    private var rotateCenterX = 0f
+    private var rotateCenterY = 0f
+    private var rotateInitialAngle = 0f
+    private var rotateDelta = 0f
+    private val docSpaceTransform = Matrix()
 
     // Pen hover tracking for palm rejection
     private var penHovering = false
@@ -191,12 +212,16 @@ class InkCanvasView(
             viewport.fitWidth(y)
             onViewportChanged()
         }
+
+        override fun onTap(x: Float, y: Float) {
+            onBackgroundTap?.invoke()
+        }
     })
 
     private val boundsCache = IdentityHashMap<Stroke, Box>()
     private var lastViewportChangeMs = 0L
     /** Committed strokes as display lists per band of half a page width. */
-    private val bands = StrokeBands(renderer, viewport.pageWidth / 2f, ::boundsOf) { it in erasedInGesture || (dragging && it in selection) }
+    private val bands = StrokeBands(renderer, viewport.pageWidth / 2f, ::boundsOf) { it in erasedInGesture || (transformingSelection && it in selection) }
     private var lastButtonState = 0
 
     init {
@@ -462,18 +487,22 @@ class InkCanvasView(
         pressureSum = 0f; pressureCount = 0
         recordPressure(event.getPressure(index))
 
+        val handle = if (selection.isNotEmpty()) handleAt(startViewX, startViewY) else Handle.NONE
         val newMode = buttonMode(event, index) ?: when {
             tool == Tool.ERASER -> Mode.ERASE
+            handle == Handle.ROTATE -> Mode.ROTATE
+            handle != Handle.NONE -> Mode.RESIZE
             selection.isNotEmpty() && selectionHit(startViewX, startViewY) -> Mode.MOVE
             tool == Tool.SELECT -> Mode.LASSO
             tool == Tool.LINE -> Mode.LINE
             else -> Mode.INK
         }
+        grabbedHandle = handle
         startMode(newMode, event)
     }
 
     private fun startMode(newMode: Mode, event: MotionEvent?) {
-        if (newMode != Mode.MOVE) clearSelection()
+        if (newMode != Mode.MOVE && newMode != Mode.RESIZE && newMode != Mode.ROTATE) clearSelection()
         mode = newMode
         when (newMode) {
             Mode.ERASE -> {
@@ -490,6 +519,25 @@ class InkCanvasView(
                 dragging = false
                 dragDx = 0f; dragDy = 0f
             }
+            Mode.RESIZE -> {
+                val r = selectionBounds(selectionRect) ?: return
+                val (ax, ay) = anchorFor(grabbedHandle, r)
+                resizeAnchorX = ax; resizeAnchorY = ay
+                val sx = viewport.toDocX(startViewX); val sy = viewport.toDocY(startViewY)
+                resizeInitialDist = hypot(sx - ax, sy - ay).coerceAtLeast(MIN_HANDLE_DIST)
+                resizeFactor = 1f
+                bands.markDirty(selection)
+                committed.invalidate()
+            }
+            Mode.ROTATE -> {
+                val r = selectionBounds(selectionRect) ?: return
+                rotateCenterX = (r.left + r.right) / 2f; rotateCenterY = (r.top + r.bottom) / 2f
+                val sx = viewport.toDocX(startViewX); val sy = viewport.toDocY(startViewY)
+                rotateInitialAngle = atan2(sy - rotateCenterY, sx - rotateCenterX)
+                rotateDelta = 0f
+                bands.markDirty(selection)
+                committed.invalidate()
+            }
             Mode.LINE -> {
                 activeBrush = newBrush()
                 lineStartX = viewport.toDocX(startViewX); lineStartY = viewport.toDocY(startViewY)
@@ -505,6 +553,15 @@ class InkCanvasView(
             }
             Mode.NONE -> Unit
         }
+    }
+
+    /** The fixed point a resize keeps in place: the corner opposite the one grabbed. */
+    private fun anchorFor(handle: Handle, r: RectF): Pair<Float, Float> = when (handle) {
+        Handle.TOP_LEFT -> r.right to r.bottom
+        Handle.TOP_RIGHT -> r.left to r.bottom
+        Handle.BOTTOM_LEFT -> r.right to r.top
+        Handle.BOTTOM_RIGHT -> r.left to r.top
+        else -> (r.left + r.right) / 2f to (r.top + r.bottom) / 2f
     }
 
     private fun newBrush() =
@@ -546,6 +603,17 @@ class InkCanvasView(
                 dragDy = (y - startViewY) / viewport.scale
                 overlay.invalidate()
             }
+            Mode.RESIZE -> {
+                val dx = viewport.toDocX(x); val dy = viewport.toDocY(y)
+                val dist = hypot(dx - resizeAnchorX, dy - resizeAnchorY).coerceAtLeast(MIN_HANDLE_DIST)
+                resizeFactor = (dist / resizeInitialDist).coerceIn(MIN_SCALE_FACTOR, MAX_SCALE_FACTOR)
+                overlay.invalidate()
+            }
+            Mode.ROTATE -> {
+                val dx = viewport.toDocX(x); val dy = viewport.toDocY(y)
+                rotateDelta = atan2(dy - rotateCenterY, dx - rotateCenterX) - rotateInitialAngle
+                overlay.invalidate()
+            }
             Mode.LINE -> {
                 trackPen(event, index, x, y)
                 updateLine(x, y)
@@ -583,6 +651,8 @@ class InkCanvasView(
             }
             Mode.LASSO -> finishLasso()
             Mode.MOVE -> finishMove()
+            Mode.RESIZE -> finishResize()
+            Mode.ROTATE -> finishRotate()
             Mode.LINE -> linePreview?.let { history.add(listOf(it)) }
             Mode.INK -> activeStrokeId?.let { inProgress.finishStroke(event, activePointerId, it) }
             Mode.NONE -> Unit
@@ -610,7 +680,7 @@ class InkCanvasView(
     }
 
     private fun resetGesture() {
-        val wasDragging = dragging
+        val wasTransforming = transformingSelection
         mode = Mode.NONE
         activePointerId = INVALID
         activeStrokeId = null
@@ -619,7 +689,10 @@ class InkCanvasView(
         lasso.clear()
         dragging = false
         dragDx = 0f; dragDy = 0f
-        if (wasDragging) {
+        resizeFactor = 1f
+        rotateDelta = 0f
+        grabbedHandle = Handle.NONE
+        if (wasTransforming) {
             bands.markDirty(selection)
             committed.invalidate()
         }
@@ -736,6 +809,18 @@ class InkCanvasView(
         replaceSelection { StrokeOps.translate(it, dx, dy) }
     }
 
+    private fun finishResize() {
+        if (kotlin.math.abs(resizeFactor - 1f) < 1e-4f) return
+        val f = resizeFactor; val ax = resizeAnchorX; val ay = resizeAnchorY
+        replaceSelection { StrokeOps.scale(it, f, ax, ay) }
+    }
+
+    private fun finishRotate() {
+        if (kotlin.math.abs(rotateDelta) < 1e-4f) return
+        val d = rotateDelta; val cx = rotateCenterX; val cy = rotateCenterY
+        replaceSelection { StrokeOps.rotate(it, d, cx, cy) }
+    }
+
     /** Selection bounds in document coordinates, or null without a selection. */
     private fun selectionBounds(out: RectF): RectF? {
         if (selection.isEmpty()) return null
@@ -754,6 +839,48 @@ class InkCanvasView(
         val pad = SELECTION_PAD_PX / viewport.scale
         return viewport.toDocX(vx) in (r.left - pad)..(r.right + pad) &&
             viewport.toDocY(vy) in (r.top - pad)..(r.bottom + pad)
+    }
+
+    /** True while the selection is being moved, resized or rotated (hidden from the normal draw). */
+    private val transformingSelection: Boolean
+        get() = (mode == Mode.MOVE && dragging) || mode == Mode.RESIZE || mode == Mode.ROTATE
+
+    /** The corner or rotate handle at this view point, or [Handle.NONE]. */
+    private fun handleAt(vx: Float, vy: Float): Handle {
+        val r = selectionBounds(selectionRect) ?: return Handle.NONE
+        val tol = HANDLE_HIT_PX
+        val corners = listOf(
+            Handle.TOP_LEFT to (r.left to r.top), Handle.TOP_RIGHT to (r.right to r.top),
+            Handle.BOTTOM_LEFT to (r.left to r.bottom), Handle.BOTTOM_RIGHT to (r.right to r.bottom),
+        )
+        for ((h, p) in corners) {
+            val sx = viewport.toViewX(p.first); val sy = viewport.toViewY(p.second)
+            if (hypot(vx - sx, vy - sy) <= tol) return h
+        }
+        val midX = viewport.toViewX((r.left + r.right) / 2f)
+        val topY = viewport.toViewY(r.top) - ROTATE_HANDLE_OFFSET_PX
+        if (hypot(vx - midX, vy - topY) <= tol) return Handle.ROTATE
+        return Handle.NONE
+    }
+
+    /**
+     * The live, doc-space-only transform of the active selection gesture (identity when none is
+     * active). Composed with [docToView] to preview strokes, or applied to the original selection
+     * bounds corners to draw the handles at their current position.
+     */
+    private fun currentSelectionTransform(): Matrix {
+        docSpaceTransform.reset()
+        when (mode) {
+            Mode.MOVE -> if (dragging) docSpaceTransform.postTranslate(dragDx, dragDy)
+            Mode.RESIZE -> {
+                docSpaceTransform.postTranslate(-resizeAnchorX, -resizeAnchorY)
+                docSpaceTransform.postScale(resizeFactor, resizeFactor)
+                docSpaceTransform.postTranslate(resizeAnchorX, resizeAnchorY)
+            }
+            Mode.ROTATE -> docSpaceTransform.postRotate(Math.toDegrees(rotateDelta.toDouble()).toFloat(), rotateCenterX, rotateCenterY)
+            else -> Unit
+        }
+        return docSpaceTransform
     }
 
     private fun boundsOf(stroke: Stroke): Box? =
@@ -782,7 +909,7 @@ class InkCanvasView(
                 val b = boundsOf(stroke) ?: continue
                 if (b.xMax < left || b.xMin > right || b.yMax < top || b.yMin > bottom) continue
                 if (stroke in erasedInGesture) continue
-                if (dragging && stroke in selection) continue
+                if (transformingSelection && stroke in selection) continue
                 renderer.draw(canvas, stroke, docToView)
             }
             canvas.restore()
@@ -814,22 +941,39 @@ class InkCanvasView(
         }
         private val labelBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCC333333.toInt() }
         private val labelBgSnapped = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE01E88E5.toInt() }
+        private val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.WHITE }
+        private val handleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = SELECTION_COLOR
+        }
         private val lassoPath = Path()
+        private val selectionPath = Path()
         private val viewRect = RectF()
+        private val cornerPoints = FloatArray(10) // 4 box corners + the rotate handle, doc space then view space
 
         override fun onDraw(canvas: Canvas) {
-            if (dragging || linePreview != null) {
+            val resizingOrRotating = mode == Mode.RESIZE || mode == Mode.ROTATE
+            if (dragging || resizingOrRotating || linePreview != null) {
                 canvas.save()
                 canvas.concat(docToView)
-                if (dragging) {
-                    canvas.translate(dragDx, dragDy)
-                    scratchMatrix.set(docToView)
-                    scratchMatrix.preTranslate(dragDx, dragDy)
-                    for (stroke in history.items) {
-                        if (stroke in selection) renderer.draw(canvas, stroke, scratchMatrix)
+                when {
+                    dragging -> {
+                        canvas.translate(dragDx, dragDy)
+                        scratchMatrix.set(docToView)
+                        scratchMatrix.preTranslate(dragDx, dragDy)
+                        for (stroke in history.items) {
+                            if (stroke in selection) renderer.draw(canvas, stroke, scratchMatrix)
+                        }
                     }
-                } else {
-                    linePreview?.let { renderer.draw(canvas, it, docToView) }
+                    resizingOrRotating -> {
+                        scratchMatrix.set(docToView)
+                        scratchMatrix.preConcat(currentSelectionTransform())
+                        for (stroke in history.items) {
+                            if (stroke in selection) renderer.draw(canvas, stroke, scratchMatrix)
+                        }
+                    }
+                    else -> linePreview?.let { renderer.draw(canvas, it, docToView) }
                 }
                 canvas.restore()
             }
@@ -842,18 +986,44 @@ class InkCanvasView(
                 canvas.drawPath(lassoPath, lassoFill)
                 canvas.drawPath(lassoPath, lassoPaint)
             }
-            selectionBounds(selectionRect)?.let { r ->
-                val pad = SELECTION_PAD_PX
-                viewRect.set(
-                    viewport.toViewX(r.left + dragDx) - pad, viewport.toViewY(r.top + dragDy) - pad,
-                    viewport.toViewX(r.right + dragDx) + pad, viewport.toViewY(r.bottom + dragDy) + pad,
-                )
-                canvas.drawRect(viewRect, lassoFill)
-                canvas.drawRect(viewRect, lassoPaint)
-            }
+            drawSelection(canvas)
             if (!cursorX.isNaN() && (mode == Mode.ERASE || tool == Tool.ERASER)) {
                 canvas.drawCircle(cursorX, cursorY, eraserRadiusPx, cursorPaint)
             }
+        }
+
+        /** The selection's (possibly moved/scaled/rotated) outline, and its drag/resize/rotate handles. */
+        private fun drawSelection(canvas: Canvas) {
+            val r = selectionBounds(selectionRect) ?: return
+            val padDoc = SELECTION_PAD_PX / viewport.scale
+            val handleOffsetDoc = ROTATE_HANDLE_OFFSET_PX / viewport.scale
+            val midX = (r.left + r.right) / 2f
+            cornerPoints[0] = r.left - padDoc; cornerPoints[1] = r.top - padDoc
+            cornerPoints[2] = r.right + padDoc; cornerPoints[3] = r.top - padDoc
+            cornerPoints[4] = r.right + padDoc; cornerPoints[5] = r.bottom + padDoc
+            cornerPoints[6] = r.left - padDoc; cornerPoints[7] = r.bottom + padDoc
+            cornerPoints[8] = midX; cornerPoints[9] = r.top - padDoc - handleOffsetDoc
+            currentSelectionTransform().mapPoints(cornerPoints)
+            fun vx(i: Int) = viewport.toViewX(cornerPoints[2 * i])
+            fun vy(i: Int) = viewport.toViewY(cornerPoints[2 * i + 1])
+
+            selectionPath.rewind()
+            selectionPath.moveTo(vx(0), vy(0))
+            selectionPath.lineTo(vx(1), vy(1)); selectionPath.lineTo(vx(2), vy(2)); selectionPath.lineTo(vx(3), vy(3))
+            selectionPath.close()
+            canvas.drawPath(selectionPath, lassoFill)
+            canvas.drawPath(selectionPath, lassoPaint)
+
+            // Resize is pen-only (see beginGesture); hide the handles on a read-only or locked view is not needed here.
+            canvas.drawLine((vx(0) + vx(1)) / 2f, (vy(0) + vy(1)) / 2f, vx(4), vy(4), handleStroke)
+            val hs = HANDLE_SIZE_PX
+            for (i in 0 until 4) {
+                viewRect.set(vx(i) - hs, vy(i) - hs, vx(i) + hs, vy(i) + hs)
+                canvas.drawRect(viewRect, handleFill)
+                canvas.drawRect(viewRect, handleStroke)
+            }
+            canvas.drawCircle(vx(4), vy(4), hs, handleFill)
+            canvas.drawCircle(vx(4), vy(4), hs, handleStroke)
         }
 
         /** Angle bubble above-right of the line's end point, kept inside the view. */
@@ -898,6 +1068,12 @@ class InkCanvasView(
         private const val MIN_LINE_LENGTH_PX = 40f
         private const val LASSO_MIN_STEP_PX = 3f
         private const val SELECTION_PAD_PX = 10f
+        private const val HANDLE_HIT_PX = 28f
+        private const val HANDLE_SIZE_PX = 9f
+        private const val ROTATE_HANDLE_OFFSET_PX = 40f
+        private const val MIN_HANDLE_DIST = 1f
+        private const val MIN_SCALE_FACTOR = 0.1f
+        private const val MAX_SCALE_FACTOR = 10f
         private const val COPY_OFFSET_PX = 24f
         private const val LABEL_OFFSET_DP = 14f
         private const val SELECTION_COLOR = 0xFF1E88E5.toInt()

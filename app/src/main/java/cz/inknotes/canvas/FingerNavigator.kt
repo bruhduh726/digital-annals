@@ -13,6 +13,8 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
         fun onPan(dx: Float, dy: Float)
         fun onZoom(factor: Float, focusX: Float, focusY: Float)
         fun onDoubleTap(x: Float, y: Float)
+        /** A single finger tapped and lifted without panning (whether or not it becomes a double tap). */
+        fun onTap(x: Float, y: Float) {}
     }
 
     private class Pt(var x: Float, var y: Float)
@@ -80,6 +82,7 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
             } else {
                 lastTapTime = time; lastTapX = downX; lastTapY = downY
             }
+            listener.onTap(downX, downY)
         }
     }
 

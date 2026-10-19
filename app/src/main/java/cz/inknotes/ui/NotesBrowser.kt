@@ -92,6 +92,7 @@ fun NotesBrowser(
     var menuFor by remember { mutableStateOf<VaultEntry?>(null) }
     var renaming by remember { mutableStateOf<VaultEntry?>(null) }
     var deleting by remember { mutableStateOf<VaultEntry?>(null) }
+    var moving by remember { mutableStateOf<VaultEntry?>(null) }
     var creating by remember { mutableStateOf<Boolean?>(null) } // true = note, false = folder
 
     LifecycleResumeEffect(Unit) {
@@ -189,6 +190,9 @@ fun NotesBrowser(
                     )
                     DropdownMenu(expanded = menuFor == e, onDismissRequest = { menuFor = null }) {
                         DropdownMenuItem(text = { Text("Rename…") }, onClick = { menuFor = null; renaming = e })
+                        if (!e.isDirectory) {
+                            DropdownMenuItem(text = { Text("Move to folder…") }, onClick = { menuFor = null; moving = e })
+                        }
                         DropdownMenuItem(text = { Text("Delete…") }, onClick = { menuFor = null; deleting = e })
                     }
                 }
@@ -239,6 +243,27 @@ fun NotesBrowser(
             renaming = null
             reload++
         }
+    }
+    moving?.let { e ->
+        FolderBrowserDialog(
+            title = "Move \"${displayName(e.name)}\" to",
+            start = e.path.substringBeforeLast('/', ""),
+            list = { d -> fs.list(d).filter { it.isDirectory && !it.name.startsWith('.') }.map { it.path } },
+            onDismiss = { moving = null },
+            onSelect = { chosen ->
+                val target = if (chosen.isEmpty()) e.name else "$chosen/${e.name}"
+                if (target != e.path) {
+                    runCatching { fs.rename(e.path, target) }
+                        .onFailure { Toast.makeText(context, "Move failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                        .onSuccess {
+                            prefs.replaceRecentNote(e.path, target)
+                            syncChanged(e.path, target)
+                        }
+                    reload++
+                }
+                moving = null
+            },
+        )
     }
     deleting?.let { e ->
         ConfirmDeleteDialog(

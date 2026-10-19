@@ -89,6 +89,7 @@ class CanvasToolsState(context: Context) {
     var editingColor by mutableStateOf<Int?>(null)
     var editingSize by mutableStateOf<Int?>(null)
     var editingEraserSize by mutableStateOf(false)
+    var editingSelectionColor by mutableStateOf(false)
     var eraserRadiusPx by mutableFloatStateOf(prefs.eraserRadiusPx)
     var showSettings by mutableStateOf(false)
     var saveState by mutableStateOf(SaveState.SAVED)
@@ -104,6 +105,8 @@ class CanvasToolsState(context: Context) {
             onEdited()
         }
         v.onSelectionChanged = { selectionCount = it }
+        // Touching the page with a finger (not drawing) gets the toolbar out of the way.
+        v.onBackgroundTap = { expanded = false }
     }
 
     /** Pushes the current tool settings into the canvas (call from AndroidView's update). */
@@ -238,10 +241,22 @@ fun BoxScope.CanvasTools(
                 )
                 Spacer(Modifier.width(8.dp))
                 TextButton(onClick = { canvas?.copySelection() }) { Text("Copy") }
+                TextButton(onClick = { state.editingSelectionColor = true }) { Text("Color") }
                 TextButton(onClick = { canvas?.deleteSelection() }) { Text("Delete") }
                 TextButton(onClick = { canvas?.clearSelection() }) { Text("Done") }
             }
         }
+    }
+
+    if (state.editingSelectionColor) {
+        ColorDialog(
+            initial = state.colors[state.colorIndex],
+            onDismiss = { state.editingSelectionColor = false },
+            onPick = { picked ->
+                canvas?.recolorSelection(picked)
+                state.editingSelectionColor = false
+            },
+        )
     }
 
     state.editingColor?.let { slot ->
