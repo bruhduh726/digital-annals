@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.HighlightAlt
 import androidx.compose.material.icons.filled.HorizontalRule
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Menu
@@ -105,6 +106,11 @@ class CanvasToolsState(context: Context) {
             onEdited()
         }
         v.onSelectionChanged = { selectionCount = it }
+        v.onImagesChanged = {
+            editCount++
+            if (saveState != SaveState.SAVING) saveState = SaveState.UNSAVED
+            onEdited()
+        }
         // Touching the page with a finger (not drawing) gets the toolbar out of the way.
         v.onBackgroundTap = { expanded = false }
     }
@@ -159,6 +165,8 @@ fun BoxScope.CanvasTools(
     clearLabel: String,
     pageBackground: PageBackground? = null,
     onPageBackground: (PageBackground) -> Unit = {},
+    /** Shows the "insert image" button (notebooks only; null hides it, e.g. for sketches). */
+    onInsertImage: (() -> Unit)? = null,
 ) {
     Surface(
         modifier = Modifier.align(Alignment.CenterStart).padding(start = 6.dp),
@@ -188,6 +196,7 @@ fun BoxScope.CanvasTools(
                     ToolButton(Icons.Default.HighlightAlt, "Lasso select", selected = state.tool == Tool.SELECT, onClick = { state.tool = Tool.SELECT })
                     ToolButton(Icons.AutoMirrored.Filled.Undo, "Undo", enabled = state.canUndo, onClick = { canvas?.undo() })
                     ToolButton(Icons.AutoMirrored.Filled.Redo, "Redo", enabled = state.canRedo, onClick = { canvas?.redo() })
+                    onInsertImage?.let { ToolButton(Icons.Default.Image, "Insert image", onClick = it) }
                 }
                 Divider()
                 Section {

@@ -69,7 +69,7 @@ class InkCanvasView(
 
     enum class Tool { PEN, LINE, ERASER, SELECT }
 
-    private enum class Mode { NONE, INK, LINE, ERASE, LASSO, MOVE, RESIZE, ROTATE }
+    private enum class Mode { NONE, INK, LINE, ERASE, LASSO, MOVE, RESIZE, ROTATE, IMAGE_DRAG }
 
     /** A handle on the selection's bounding box, or [NONE] (not touching one). */
     private enum class Handle { NONE, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, ROTATE }
@@ -104,7 +104,16 @@ class InkCanvasView(
     /** Number of selected strokes (0 = no selection). */
     var onSelectionChanged: ((Int) -> Unit)? = null
 
+    /** An image was selected or deselected (tap it, in Select mode, to select; Delete to remove). */
+    var onImageSelected: ((Boolean) -> Unit)? = null
+
+    /** A placed image was added, moved or deleted. */
+    var onImagesChanged: (() -> Unit)? = null
+
     val history = EditHistory<Stroke>()
+
+    /** Images placed on the page (notebooks only); empty and unused for sketches. */
+    val images = EditHistory<PlacedImage>()
     val viewport = Viewport(pageWidth)
 
     /** Pen sizes are chosen in sketch units; multiply by this to get this canvas's units. */
@@ -176,6 +185,12 @@ class InkCanvasView(
     private var dragDy = 0f
     private var grabbedHandle = Handle.NONE
 
+    // IMAGE_DRAG (reuses dragging/dragDx/dragDy above, modes are mutually exclusive)
+    private var selectedImage: PlacedImage? = null
+    private var draggedImage: PlacedImage? = null
+    private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val imageDst = RectF()
+
     // RESIZE (uniform scale from a corner handle, anchored at the opposite corner)
     private var resizeAnchorX = 0f
     private var resizeAnchorY = 0f
@@ -243,6 +258,11 @@ class InkCanvasView(
             invalidateLayers()
             onHistoryChanged?.invoke(history.canUndo, history.canRedo)
         }
+        images.listener = {
+            if (selectedImage != null && selectedImage !in images.items) clearImageSelection()
+            committed.invalidate()
+            onImagesChanged?.invoke()
+        }
     }
 
     // ---------------------------------------------------------------- commands
@@ -276,7 +296,8 @@ class InkCanvasView(
     /** Redraws the background layer, e.g. when a page bitmap finished rendering. */
     fun redrawBackground() = committed.invalidate()
 
-    /** Document y at the vertical centre of the view. */
+    /** Document x and y at the centre of the view (e.g. where to place a newly inserted image). */
+    val centerDocX: Float get() = viewport.toDocX(width / 2f)
     val centerDocY: Float get() = viewport.toDocY(height / 2f)
 
     /** Scrolls so document y [docY] is at the top of the view (keeps the zoom). */
@@ -322,6 +343,43 @@ class InkCanvasView(
         if (mode != Mode.NONE || selection.isEmpty()) return
         history.remove(selection.toList())
     }
+
+    // ---------------------------------------------------------------- placed images
+
+    /** Replaces all placed images (e.g. after opening a file); clears undo history and selection. */
+    fun loadImages(list: List<PlacedImage>) {
+        clearImageSelection()
+        images.reset(list)
+    }
+
+    /** Snapshot of the placed images in z-order. */
+    fun imagesSnapshot(): List<PlacedImage> = images.items.toList()
+
+    /** Adds [image] on top, undoably. */
+    fun addImage(image: PlacedImage) {
+        if (mode != Mode.NONE) return
+        images.add(listOf(image))
+    }
+
+    val hasImageSelection: Boolean get() = selectedImage != null
+
+    fun clearImageSelection() {
+        if (selectedImage == null) return
+        selectedImage = null
+        overlay.invalidate()
+        onImageSelected?.invoke(false)
+    }
+
+    fun deleteSelectedImage() {
+        if (mode != Mode.NONE) return
+        val img = selectedImage ?: return
+        images.remove(listOf(img))
+        clearImageSelection()
+    }
+
+    /** The topmost placed image under this document point, or null. */
+    private fun imageAt(docX: Float, docY: Float): PlacedImage? =
+        images.items.asReversed().firstOrNull { docX in it.x..(it.x + it.width) && docY in it.y..(it.y + it.height) }
 
     /** Adds an offset copy of the selection on top and selects the copy, ready to be dragged. */
     /** Adds strokes in one undoable step (e.g. restored from a rescue copy). */
@@ -488,21 +546,27 @@ class InkCanvasView(
         recordPressure(event.getPressure(index))
 
         val handle = if (selection.isNotEmpty()) handleAt(startViewX, startViewY) else Handle.NONE
+        val hitImage = if (tool == Tool.SELECT && handle == Handle.NONE && !(selection.isNotEmpty() && selectionHit(startViewX, startViewY))) {
+            imageAt(viewport.toDocX(startViewX), viewport.toDocY(startViewY))
+        } else null
         val newMode = buttonMode(event, index) ?: when {
             tool == Tool.ERASER -> Mode.ERASE
             handle == Handle.ROTATE -> Mode.ROTATE
             handle != Handle.NONE -> Mode.RESIZE
             selection.isNotEmpty() && selectionHit(startViewX, startViewY) -> Mode.MOVE
+            hitImage != null -> Mode.IMAGE_DRAG
             tool == Tool.SELECT -> Mode.LASSO
             tool == Tool.LINE -> Mode.LINE
             else -> Mode.INK
         }
         grabbedHandle = handle
+        draggedImage = hitImage
         startMode(newMode, event)
     }
 
     private fun startMode(newMode: Mode, event: MotionEvent?) {
         if (newMode != Mode.MOVE && newMode != Mode.RESIZE && newMode != Mode.ROTATE) clearSelection()
+        if (newMode != Mode.IMAGE_DRAG) clearImageSelection()
         mode = newMode
         when (newMode) {
             Mode.ERASE -> {
@@ -516,6 +580,12 @@ class InkCanvasView(
                 overlay.invalidate()
             }
             Mode.MOVE -> {
+                dragging = false
+                dragDx = 0f; dragDy = 0f
+            }
+            Mode.IMAGE_DRAG -> {
+                selectedImage = draggedImage
+                onImageSelected?.invoke(true)
                 dragging = false
                 dragDx = 0f; dragDy = 0f
             }
@@ -603,6 +673,15 @@ class InkCanvasView(
                 dragDy = (y - startViewY) / viewport.scale
                 overlay.invalidate()
             }
+            Mode.IMAGE_DRAG -> {
+                if (!dragging) {
+                    dragging = true
+                    committed.invalidate() // hides the image there; the overlay draws it moving
+                }
+                dragDx = (x - startViewX) / viewport.scale
+                dragDy = (y - startViewY) / viewport.scale
+                overlay.invalidate()
+            }
             Mode.RESIZE -> {
                 val dx = viewport.toDocX(x); val dy = viewport.toDocY(y)
                 val dist = hypot(dx - resizeAnchorX, dy - resizeAnchorY).coerceAtLeast(MIN_HANDLE_DIST)
@@ -651,6 +730,7 @@ class InkCanvasView(
             }
             Mode.LASSO -> finishLasso()
             Mode.MOVE -> finishMove()
+            Mode.IMAGE_DRAG -> finishImageDrag()
             Mode.RESIZE -> finishResize()
             Mode.ROTATE -> finishRotate()
             Mode.LINE -> linePreview?.let { history.add(listOf(it)) }
@@ -681,6 +761,7 @@ class InkCanvasView(
 
     private fun resetGesture() {
         val wasTransforming = transformingSelection
+        val wasDraggingImage = mode == Mode.IMAGE_DRAG && dragging
         mode = Mode.NONE
         activePointerId = INVALID
         activeStrokeId = null
@@ -692,10 +773,12 @@ class InkCanvasView(
         resizeFactor = 1f
         rotateDelta = 0f
         grabbedHandle = Handle.NONE
+        draggedImage = null
         if (wasTransforming) {
             bands.markDirty(selection)
             committed.invalidate()
         }
+        if (wasDraggingImage) committed.invalidate()
         overlay.invalidate()
     }
 
@@ -809,6 +892,16 @@ class InkCanvasView(
         replaceSelection { StrokeOps.translate(it, dx, dy) }
     }
 
+    private fun finishImageDrag() {
+        val img = selectedImage ?: return
+        if (dragDx == 0f && dragDy == 0f) return
+        val moved = img.movedBy(dragDx, dragDy)
+        // Set before replace(): its listener would otherwise see the old (now gone) selectedImage
+        // and clear the selection (firing onImageSelected(false)) before this function can restore it.
+        selectedImage = moved
+        images.replace(mapOf(img to moved))
+    }
+
     private fun finishResize() {
         if (kotlin.math.abs(resizeFactor - 1f) < 1e-4f) return
         val f = resizeFactor; val ax = resizeAnchorX; val ay = resizeAnchorY
@@ -896,6 +989,8 @@ class InkCanvasView(
             // Only strokes in view: a long notebook has thousands on other pages.
             val left = viewport.toDocX(0f); val right = viewport.toDocX(width.toFloat())
             val top = viewport.toDocY(0f); val bottom = viewport.toDocY(height.toFloat())
+            // Images sit under the ink, so strokes can annotate over them.
+            if (images.items.isNotEmpty()) drawImages(canvas, left, top, right, bottom)
             if (canvas.isHardwareAccelerated) {
                 val settled = SystemClock.uptimeMillis() - lastViewportChangeMs >= TILE_SETTLE_MS
                 val stale = bands.draw(canvas, docToView, viewport.scale, viewport.fitScale * MAX_TILE_ZOOM, settled, left, top, right, bottom)
@@ -911,6 +1006,19 @@ class InkCanvasView(
                 if (stroke in erasedInGesture) continue
                 if (transformingSelection && stroke in selection) continue
                 renderer.draw(canvas, stroke, docToView)
+            }
+            canvas.restore()
+        }
+
+        private fun drawImages(canvas: Canvas, left: Float, top: Float, right: Float, bottom: Float) {
+            val draggingThis = mode == Mode.IMAGE_DRAG && dragging
+            canvas.save()
+            canvas.concat(docToView)
+            for (img in images.items) {
+                if (draggingThis && img === selectedImage) continue
+                if (img.x + img.width < left || img.x > right || img.y + img.height < top || img.y > bottom) continue
+                imageDst.set(img.x, img.y, img.x + img.width, img.y + img.height)
+                canvas.drawBitmap(img.bitmap, null, imageDst, imagePaint)
             }
             canvas.restore()
         }
@@ -954,17 +1062,23 @@ class InkCanvasView(
 
         override fun onDraw(canvas: Canvas) {
             val resizingOrRotating = mode == Mode.RESIZE || mode == Mode.ROTATE
-            if (dragging || resizingOrRotating || linePreview != null) {
+            val movingStrokes = mode == Mode.MOVE && dragging
+            val draggingImage = mode == Mode.IMAGE_DRAG && dragging
+            if (movingStrokes || resizingOrRotating || draggingImage || linePreview != null) {
                 canvas.save()
                 canvas.concat(docToView)
                 when {
-                    dragging -> {
+                    movingStrokes -> {
                         canvas.translate(dragDx, dragDy)
                         scratchMatrix.set(docToView)
                         scratchMatrix.preTranslate(dragDx, dragDy)
                         for (stroke in history.items) {
                             if (stroke in selection) renderer.draw(canvas, stroke, scratchMatrix)
                         }
+                    }
+                    draggingImage -> selectedImage?.let { img ->
+                        imageDst.set(img.x + dragDx, img.y + dragDy, img.x + img.width + dragDx, img.y + img.height + dragDy)
+                        canvas.drawBitmap(img.bitmap, null, imageDst, imagePaint)
                     }
                     resizingOrRotating -> {
                         scratchMatrix.set(docToView)
@@ -987,9 +1101,23 @@ class InkCanvasView(
                 canvas.drawPath(lassoPath, lassoPaint)
             }
             drawSelection(canvas)
+            drawImageSelection(canvas)
             if (!cursorX.isNaN() && (mode == Mode.ERASE || tool == Tool.ERASER)) {
                 canvas.drawCircle(cursorX, cursorY, eraserRadiusPx, cursorPaint)
             }
+        }
+
+        /** A dashed outline around the selected image, at its current (possibly dragged) position. */
+        private fun drawImageSelection(canvas: Canvas) {
+            val img = selectedImage ?: return
+            val dx = if (mode == Mode.IMAGE_DRAG) dragDx else 0f
+            val dy = if (mode == Mode.IMAGE_DRAG) dragDy else 0f
+            val pad = SELECTION_PAD_PX
+            viewRect.set(
+                viewport.toViewX(img.x + dx) - pad, viewport.toViewY(img.y + dy) - pad,
+                viewport.toViewX(img.x + img.width + dx) + pad, viewport.toViewY(img.y + img.height + dy) + pad,
+            )
+            canvas.drawRect(viewRect, lassoPaint)
         }
 
         /** The selection's (possibly moved/scaled/rotated) outline, and its drag/resize/rotate handles. */

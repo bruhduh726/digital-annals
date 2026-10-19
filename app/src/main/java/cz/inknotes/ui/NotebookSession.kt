@@ -1,13 +1,16 @@
 package cz.inknotes.ui
 
+import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.ink.strokes.Stroke
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import cz.inknotes.canvas.InkConvert
+import cz.inknotes.canvas.PlacedImage
 import cz.inknotes.model.InkBrush
 import cz.inknotes.pdf.NotebookIndex
 import cz.inknotes.pdf.NotebookPages
 import cz.inknotes.pdf.PageLayout
+import cz.inknotes.pdf.PdfImage
 import cz.inknotes.pdf.PdfInk
 import cz.inknotes.pdf.PdfAppend
 import cz.inknotes.pdf.PdfSave
@@ -30,7 +33,9 @@ import kotlin.math.roundToInt
  * coordinates of the stacked [PageLayout]; on save each stroke goes to the page where it starts.
  * A save rewrites only pages whose strokes changed, converts only new strokes ([NotebookIndex]),
  * and streams an incremental update to a temp file that atomically replaces the PDF, never over
- * changes that arrived via sync. Call from a background thread under [lock].
+ * changes that arrived via sync. Placed images ([PlacedImage]) are saved the same way, but a page
+ * with image changes always goes through the slower (still correct) PdfBox path: images are few,
+ * so no per-image diffing is needed. Call from a background thread under [lock].
  */
 class NotebookSession(private val fs: VaultFs, path: String) {
     var path: String = path
@@ -48,8 +53,10 @@ class NotebookSession(private val fs: VaultFs, path: String) {
     private val index = NotebookIndex<Stroke>()
     /** For appending saves; null when they are not possible (PdfBox saves instead). */
     private var structure: PdfStructure? = null
+    /** The images last known to match the file, by page (identity; images are immutable). */
+    private var savedImages: Map<Int, List<PlacedImage>> = emptyMap()
 
-    class Opened(val layout: PageLayout, val strokes: List<Stroke>, val rotatedPages: Int)
+    class Opened(val layout: PageLayout, val strokes: List<Stroke>, val images: List<PlacedImage>, val rotatedPages: Int)
 
     fun open(): Opened {
         val t0 = System.nanoTime()
@@ -61,18 +68,28 @@ class NotebookSession(private val fs: VaultFs, path: String) {
             // PdfBox is single-threaded: read the stored data in order, then decode and build the
             // stroke meshes (the slow part) on all cores.
             val stored = l.slots.map { slot -> PdfInk.readStored(doc, slot.index) }
+            val imagesByPage = l.slots.associate { slot -> slot.index to readImages(doc, slot.index, slot.top) }
             val t1 = System.nanoTime()
             val pages = decodeParallel(l, stored)
             val rotated = (0 until doc.numberOfPages).count { doc.getPage(it).rotation % 360 != 0 }
             layout = l
             index.reset(pages)
+            savedImages = imagesByPage
             structure = PdfStructure.scan(doc, length)
             version = stampBefore?.let { FileVersion(it, sha) }
             val strokes = pages.values.flatMap { list -> list.map { it.first } }
-            Log.i(TAG, "perf: open ${strokes.size} strokes: parse ${(t1 - t0) / 1_000_000} ms, decode ${(System.nanoTime() - t1) / 1_000_000} ms")
-            return Opened(l, strokes, rotated)
+            val images = imagesByPage.values.flatten()
+            Log.i(TAG, "perf: open ${strokes.size} strokes, ${images.size} images: parse ${(t1 - t0) / 1_000_000} ms, decode ${(System.nanoTime() - t1) / 1_000_000} ms")
+            return Opened(l, strokes, images, rotated)
         }
     }
+
+    /** Images stored on [pageIndex], decoded and shifted to the canvas's absolute coordinates. */
+    private fun readImages(doc: PDDocument, pageIndex: Int, top: Float): List<PlacedImage> =
+        PdfImage.read(doc, pageIndex).mapNotNull { img ->
+            val bitmap = runCatching { BitmapFactory.decodeByteArray(img.jpeg, 0, img.jpeg.size) }.getOrNull() ?: return@mapNotNull null
+            PlacedImage(bitmap, img.jpeg, img.x, img.y + top, img.width, img.height)
+        }
 
     /** Decodes stored strokes into canvas strokes, keeping page and z-order. */
     private fun decodeParallel(l: PageLayout, stored: List<List<PdfInk.Stored>>): Map<Int, List<Pair<Stroke, String?>>> {
@@ -97,14 +114,18 @@ class NotebookSession(private val fs: VaultFs, path: String) {
     fun changedExternally(): Boolean = store.changedSince(path, version)
 
     /**
-     * Writes [strokes]; returns null when the file already contained exactly these strokes.
-     * Normally the update is appended directly ([PdfAppend], no parsing); PdfBox does it when the
-     * file's structure needs it (first save of an older page, conflict copies, unusual PDFs).
+     * Writes [strokes] and [images]; returns null when the file already matches both. Normally
+     * the update is appended directly ([PdfAppend], no parsing); PdfBox does it when the file's
+     * structure needs it (first save of an older page, conflict copies, unusual PDFs) or a page's
+     * images changed (always rewritten in full, there being few of them).
      */
-    fun save(strokes: List<Stroke>): DocumentStore.SaveResult? {
+    fun save(strokes: List<Stroke>, images: List<PlacedImage> = emptyList()): DocumentStore.SaveResult? {
         val plans = index.plan(strokes, ::pageOf, ::convert, allPages = false)
-        if (plans.isEmpty()) return null
+        val imagesByPage = images.groupBy(::pageOfImage)
+        val dirtyImagePages = (imagesByPage.keys + savedImages.keys).filter { !sameImages(imagesByPage[it], savedImages[it]) }.toSet()
+        if (plans.isEmpty() && dirtyImagePages.isEmpty()) return null
         var used = plans
+        var usedImagePages = dirtyImagePages
         var written: List<List<String>> = emptyList()
         var after: PdfStructure? = null
         val st = structure
@@ -112,7 +133,7 @@ class NotebookSession(private val fs: VaultFs, path: String) {
         var fast = false
         val result = store.save(path, version) { out, conflict ->
             val file = fs.localFile(path)
-            if (!conflict && st != null && file != null && file.length() == st.length && plans.all { st.canAppendTo(it.page) }) {
+            if (!conflict && dirtyImagePages.isEmpty() && st != null && file != null && file.length() == st.length && plans.all { st.canAppendTo(it.page) }) {
                 fast = true
                 file.inputStream().use { input -> copyExactly(input, out, st.length) }
                 val appended = PdfAppend.append(st, plans.map { PdfAppend.PageUpdate(it.page, it.items) }, out)
@@ -122,32 +143,48 @@ class NotebookSession(private val fs: VaultFs, path: String) {
                 load { doc, length, source ->
                     // A conflict copy must hold the whole document, not just the changed pages.
                     used = if (conflict) index.plan(strokes, ::pageOf, ::convert, allPages = true) else plans
-                    val maxPage = used.maxOfOrNull { it.page } ?: -1
+                    usedImagePages = if (conflict) (imagesByPage.keys + savedImages.keys) else dirtyImagePages
+                    val maxPage = maxOf(used.maxOfOrNull { it.page } ?: -1, usedImagePages.maxOrNull() ?: -1)
                     while (doc.numberOfPages <= maxPage) NotebookPages.insertAfter(doc, doc.numberOfPages - 1)
                     written = used.map { PdfInk.write(doc, it.page, it.items).names }
+                    for (page in usedImagePages) {
+                        PdfImage.write(doc, page, imagesByPage[page].orEmpty().map { convertImage(it, page) })
+                    }
                     val saved = source().useRead { PdfSave.incremental(doc, it, length, out) }
                     after = PdfStructure.afterSave(doc, saved)
                 }
             }
         }
-        Log.i(TAG, "perf: save ${if (fast) "appended" else "via PdfBox"} ${plans.sumOf { it.items.size }} strokes on ${plans.size} pages in ${(System.nanoTime() - t0) / 1_000_000} ms")
+        Log.i(
+            TAG,
+            "perf: save ${if (fast) "appended" else "via PdfBox"} ${plans.sumOf { it.items.size }} strokes on ${plans.size} pages" +
+                (if (usedImagePages.isNotEmpty()) ", images on ${usedImagePages.size} pages" else "") +
+                " in ${(System.nanoTime() - t0) / 1_000_000} ms",
+        )
         // Only after the file was replaced: the index and structure now describe the new file.
         path = result.path
         version = result.version
         structure = after
         index.commit(used, written, strokes)
+        savedImages = imagesByPage
         return result
     }
 
-    /** Saves [strokes], then inserts a page after [index]. Reopen afterwards. */
-    fun insertPageAfter(index: Int, strokes: List<Stroke>): DocumentStore.SaveResult {
-        save(strokes)
+    /** True if [a] and [b] are the same images in the same order (identity; null treated as empty). */
+    private fun sameImages(a: List<PlacedImage>?, b: List<PlacedImage>?): Boolean {
+        val x = a.orEmpty(); val y = b.orEmpty()
+        return x.size == y.size && x.indices.all { x[it] === y[it] }
+    }
+
+    /** Saves [strokes] and [images], then inserts a page after [index]. Reopen afterwards. */
+    fun insertPageAfter(index: Int, strokes: List<Stroke>, images: List<PlacedImage>): DocumentStore.SaveResult {
+        save(strokes, images)
         return pageOperation { NotebookPages.insertAfter(it, index) }
     }
 
-    /** Deletes page [index] with its strokes (other pages are saved first). Reopen afterwards. */
-    fun deletePage(index: Int, strokes: List<Stroke>): DocumentStore.SaveResult {
-        save(strokes.filter { pageOf(it) != index })
+    /** Deletes page [index] with its content (other pages are saved first). Reopen afterwards. */
+    fun deletePage(index: Int, strokes: List<Stroke>, images: List<PlacedImage>): DocumentStore.SaveResult {
+        save(strokes.filter { pageOf(it) != index }, images.filter { pageOfImage(it) != index })
         return pageOperation { NotebookPages.delete(it, index) }
     }
 
@@ -223,10 +260,18 @@ class NotebookSession(private val fs: VaultFs, path: String) {
 
     private fun pageOf(s: Stroke): Int = layout.pageAt(if (s.inputs.size > 0) s.inputs.get(0).y else 0f)
 
+    private fun pageOfImage(img: PlacedImage): Int = layout.pageAt(img.y)
+
     /** The stroke in page units, with its outline (only for strokes that are not in the file yet). */
     private fun convert(s: Stroke, page: Int): PdfInk.PageStroke {
         val dy = -layout.slots[page].top
         return PdfInk.PageStroke(layout.shift(InkConvert.toModel(s), dy), InkConvert.outlines(s).map { layout.shift(it, dy) })
+    }
+
+    /** The image in page-local units, with its original (never re-encoded) JPEG bytes. */
+    private fun convertImage(img: PlacedImage, page: Int): PdfImage.PlacedImage {
+        val top = layout.slots[page].top
+        return PdfImage.PlacedImage(img.x, img.y - top, img.width, img.height, img.jpeg)
     }
 
     private companion object {

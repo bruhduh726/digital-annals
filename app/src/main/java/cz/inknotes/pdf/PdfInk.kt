@@ -113,7 +113,7 @@ object PdfInk {
      * Incremental saves only write objects flagged as updated, and there must be a flagged path from
      * the catalog to each changed object: catalog -> page tree nodes -> page -> annotation array.
      */
-    private fun markForIncrementalSave(doc: PDDocument, page: PDPage) {
+    internal fun markForIncrementalSave(doc: PDDocument, page: PDPage) {
         doc.documentCatalog.cosObject.isNeedToBeUpdated = true
         var node: COSDictionary? = page.cosObject
         while (node != null) {

@@ -2,6 +2,8 @@ package cz.inknotes.ui
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +38,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import cz.inknotes.canvas.InkCanvasView
 import cz.inknotes.canvas.PdfPagesBackground
+import cz.inknotes.canvas.PlacedImage
 import cz.inknotes.live.LiveServer
 import cz.inknotes.live.LiveShare
 import cz.inknotes.pdf.NotebookFactory
@@ -66,6 +69,8 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var currentPage by remember { mutableIntStateOf(0) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var imageSelected by remember { mutableStateOf(false) }
+    var confirmDeleteImage by remember { mutableStateOf(false) }
     val recovery = remember { recoveryStore(context) }
     var recoveryOffer by remember { mutableStateOf<Recovery.Copy?>(null) }
     /** Rescue copy whose strokes are on the canvas; deleted after the next successful save. */
@@ -73,6 +78,22 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
     var saveError by remember { mutableStateOf<String?>(null) }
 
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+
+    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val v = canvas
+        if (uri == null || v == null) return@rememberLauncherForActivityResult
+        AppScope.launch {
+            val loaded = withContext(Dispatchers.IO) { runCatching { ImageInsert.load(context, uri) } }
+            withContext(Dispatchers.Main) {
+                loaded.onSuccess { img ->
+                    // A reasonable default size: a third of the page width, the image's own aspect ratio.
+                    val width = opened?.layout?.width?.div(3f) ?: (v.width / 3f / v.viewport.scale)
+                    val height = width * img.bitmap.height / img.bitmap.width
+                    v.addImage(PlacedImage(img.bitmap, img.jpeg, v.centerDocX - width / 2f, v.centerDocY - height / 2f, width, height))
+                }.onFailure { toast("Couldn't add that image: ${it.message}") }
+            }
+        }
+    }
 
     /** Uploads after a save: at once, or ([immediate] false, autosaves) when writing pauses. */
     fun syncAfter(r: DocumentStore.SaveResult?, immediate: Boolean = true) {
@@ -93,6 +114,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             o.layout.slots.map { LiveShare.Page(it.width, it.height, it.top) }, o.layout.width,
         )
         v.loadStrokes(o.strokes)
+        v.loadImages(o.images)
         scrollToPage?.let { p -> o.layout.slots.getOrNull(p)?.let { v.scrollToDocY(it.top - 8f) } }
         LiveServer.shareViewport(v)
         currentPage = o.layout.pageAt(v.centerDocY).coerceAtLeast(0)
@@ -107,12 +129,13 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             then(Result.success(null)); return
         }
         val strokes = v.strokesSnapshot()
+        val images = v.imagesSnapshot()
         val key = session.path
         val pending = pendingRecovery
         session.dirty = false
         tools.saveState = SaveState.SAVING
         AppScope.launch {
-            val result = runCatching { session.lock.withLock { session.save(strokes) } }
+            val result = runCatching { session.lock.withLock { session.save(strokes, images) } }
             var rescue: Result<Unit>? = null
             if (result.isFailure) {
                 session.dirty = true
@@ -148,17 +171,18 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         save { result -> if (result.isFailure) closing = false else onClose() }
     }
 
-    /** Runs a page operation (it saves the strokes first), then reopens the file. */
-    fun pageOperation(scrollTo: Int, op: (List<androidx.ink.strokes.Stroke>) -> DocumentStore.SaveResult) {
+    /** Runs a page operation (it saves the strokes and images first), then reopens the file. */
+    fun pageOperation(scrollTo: Int, op: (List<androidx.ink.strokes.Stroke>, List<PlacedImage>) -> DocumentStore.SaveResult) {
         val v = canvas ?: return
         if (busy || v.isDrawing) return
         busy = true
         val strokes = v.strokesSnapshot()
+        val images = v.imagesSnapshot()
         AppScope.launch {
             val key = session.path
             val result = runCatching {
                 session.lock.withLock {
-                    val r = op(strokes)
+                    val r = op(strokes, images)
                     r to session.open()
                 }
             }
@@ -246,6 +270,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                         currentPage = (opened?.layout?.pageAt(v.centerDocY) ?: 0).coerceAtLeast(0)
                         LiveServer.shareViewport(v)
                     }
+                    v.onImageSelected = { imageSelected = it }
                     canvas = v
                     v.post { show(v, o) }
                 }
@@ -262,7 +287,23 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                 o.layout.slots.getOrNull(currentPage)?.let { canvas?.clearRange(it.top - o.layout.gap / 2, it.bottom + o.layout.gap / 2) }
             },
             clearLabel = "Clear page ${currentPage + 1} (undoable)",
+            onInsertImage = { pickImage.launch("image/*") },
         )
+        if (imageSelected) {
+            Surface(
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
+                shape = RoundedCornerShape(22.dp),
+                tonalElevation = 3.dp,
+                shadowElevation = 4.dp,
+            ) {
+                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Image selected", style = MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = { confirmDeleteImage = true }) { Text("Delete") }
+                    TextButton(onClick = { canvas?.clearImageSelection() }) { Text("Done") }
+                }
+            }
+        }
         // Page bar: position, add a page after this one, delete this page.
         Surface(
             modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
@@ -277,7 +318,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                 else {
                     ToolButton(Icons.Default.NoteAdd, "Add a page after this one", onClick = {
                         val after = currentPage
-                        pageOperation(after + 1) { strokes -> session.insertPageAfter(after, strokes) }
+                        pageOperation(after + 1) { strokes, images -> session.insertPageAfter(after, strokes, images) }
                     })
                     ToolButton(Icons.Default.Delete, "Delete this page", enabled = o.layout.size > 1, onClick = { confirmDelete = true })
                 }
@@ -322,6 +363,20 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         )
     }
 
+    if (confirmDeleteImage) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteImage = false },
+            title = { Text("Delete this image?") },
+            text = { Text("This cannot be undone.") },
+            confirmButton = {
+                TextButton(onClick = { confirmDeleteImage = false; canvas?.deleteSelectedImage() }) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteImage = false }) { Text("Cancel") } },
+        )
+    }
+
     if (confirmDelete) {
         val page = currentPage
         AlertDialog(
@@ -331,7 +386,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
-                    pageOperation((page - 1).coerceAtLeast(0)) { strokes -> session.deletePage(page, strokes) }
+                    pageOperation((page - 1).coerceAtLeast(0)) { strokes, images -> session.deletePage(page, strokes, images) }
                 }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
