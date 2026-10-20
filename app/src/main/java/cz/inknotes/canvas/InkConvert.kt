@@ -9,6 +9,7 @@ import androidx.ink.strokes.Stroke
 import androidx.ink.strokes.StrokeInput
 import cz.inknotes.model.InkBrush
 import cz.inknotes.model.InkStroke
+import kotlin.math.PI
 import kotlin.math.roundToInt
 
 /** Converts between Jetpack Ink strokes and the file-format [InkStroke], and extracts outlines. */
@@ -27,9 +28,9 @@ object InkConvert {
         for (i in 0 until n) {
             inputs.populate(i, p)
             xs += round(p.x, 100f); ys += round(p.y, 100f); ts += p.elapsedTimeMillis
-            ps?.add(round(p.pressure, 1000f))
-            tilts?.add(round(p.tiltRadians, 1000f))
-            orients?.add(round(p.orientationRadians, 1000f))
+            ps?.add(roundInRange(p.pressure, 1000f, 1f))
+            tilts?.add(roundInRange(p.tiltRadians, 1000f, HALF_PI))
+            orients?.add(roundInRange(p.orientationRadians, 1000f, TWO_PI_BELOW))
         }
         val b = stroke.brush
         return InkStroke(
@@ -48,9 +49,12 @@ object InkConvert {
                     y = model.y[i],
                     elapsedTimeMillis = model.t[i],
                     toolType = InputToolType.STYLUS,
-                    pressure = model.p?.get(i) ?: StrokeInput.NO_PRESSURE,
-                    tiltRadians = model.tilt?.get(i) ?: StrokeInput.NO_TILT,
-                    orientationRadians = model.orient?.get(i) ?: StrokeInput.NO_ORIENTATION,
+                    // Clamped defensively: a file written before this range clamp existed (see
+                    // roundInRange) can have a value just over the limit, which StrokeInput.create
+                    // rejects outright.
+                    pressure = clampInRange(model.p?.get(i) ?: StrokeInput.NO_PRESSURE, 1f),
+                    tiltRadians = clampInRange(model.tilt?.get(i) ?: StrokeInput.NO_TILT, HALF_PI),
+                    orientationRadians = clampInRange(model.orient?.get(i) ?: StrokeInput.NO_ORIENTATION, TWO_PI_BELOW),
                 ),
             )
         }
@@ -85,4 +89,23 @@ object InkConvert {
     }
 
     private fun round(v: Float, scale: Float) = (v * scale).roundToInt() / scale
+
+    /**
+     * Rounds a pressure/tilt/orientation value, keeping it inside the range Jetpack Ink requires
+     * (sentinel "unset" values are negative and pass through unrounded). Rounding alone can push a
+     * value right at the top of its range (e.g. tilt at exactly pi/2) just over the limit, which
+     * [StrokeInput.create] then rejects when the file is reopened; clamping keeps it valid.
+     */
+    private fun roundInRange(v: Float, scale: Float, max: Float): Float {
+        if (v < 0f) return v
+        return round(v, scale).coerceIn(0f, max)
+    }
+
+    private fun clampInRange(v: Float, max: Float): Float {
+        if (v < 0f) return v
+        return v.coerceIn(0f, max)
+    }
+
+    private val HALF_PI = (PI / 2).toFloat()
+    private val TWO_PI_BELOW = Math.nextDown(2 * PI).toFloat()
 }
