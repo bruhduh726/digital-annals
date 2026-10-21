@@ -1220,7 +1220,10 @@ class InkCanvasView(
             scratchMatrix.postConcat(currentSelectionTransform())
             canvas.save()
             canvas.concat(scratchMatrix)
-            canvas.drawBitmap(img.bitmap, 0f, 0f, imagePaint)
+            // scratchMatrix maps the (0,0)-(width,height) doc-space box, not the bitmap's own pixel
+            // size, onto the canvas — draw into that box instead of at native pixel size.
+            imageDst.set(0f, 0f, img.width, img.height)
+            canvas.drawBitmap(img.bitmap, null, imageDst, imagePaint)
             canvas.restore()
         }
 

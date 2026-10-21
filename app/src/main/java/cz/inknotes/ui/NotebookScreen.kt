@@ -115,6 +115,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         )
         v.loadStrokes(o.strokes)
         v.loadImages(o.images)
+        LiveServer.shareImages(v)
         scrollToPage?.let { p -> o.layout.slots.getOrNull(p)?.let { v.scrollToDocY(it.top - 8f) } }
         LiveServer.shareViewport(v)
         currentPage = o.layout.pageAt(v.centerDocY).coerceAtLeast(0)
@@ -265,6 +266,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                     tools.bind(v) {
                         session.dirty = true
                         LiveServer.shareStrokes(v)
+                        LiveServer.shareImages(v)
                     }
                     v.onViewportChanged = {
                         currentPage = (opened?.layout?.pageAt(v.centerDocY) ?: 0).coerceAtLeast(0)

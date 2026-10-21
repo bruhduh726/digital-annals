@@ -61,7 +61,8 @@ let tablet = null;               // tablet's visible rect in document units
 let follow = false;
 const images = new Map();        // "page:bucket" -> HTMLImageElement
 let dirty = true;
-let reloadToken = 0;             // bumped to force a fresh page PNG after dropping an image
+let placed = [], placedVersion = -1;   // placed images: {id, x, y, w, h, r}
+const placedBitmaps = new Map();       // id -> HTMLImageElement
 const dpr = () => window.devicePixelRatio || 1;
 
 // ------------------------------------------------------------------ layout & view
@@ -114,7 +115,7 @@ function pageImage(i, page) {
   if (!img) {
     img = new Image();
     img.onload = () => { dirty = true; };
-    img.src = `/api/page?doc=${doc.id}&i=${i}&w=${bucket}&r=${reloadToken}`;
+    img.src = `/api/page?doc=${doc.id}&i=${i}&w=${bucket}`;
     images.set(key, img);
   }
   if (img.complete && img.naturalWidth) return img;
@@ -143,6 +144,7 @@ function draw() {
       const img = pageImage(i, p);
       if (img) ctx.drawImage(img, 0, p.top, p.width, p.height);
     });
+    drawPlaced();
   } else {
     ctx.fillStyle = "#fff";
     ctx.fillRect(0, 0, doc.pageWidth, Math.max(contentBottom + 200, bottom));
@@ -179,6 +181,43 @@ function draw() {
 }
 (function frame() { if (dirty) draw(); requestAnimationFrame(frame); })();
 
+// The page PNGs don't include annotations, so placed images are drawn here, rotated about their centre.
+function drawPlaced() {
+  for (const p of placed) {
+    let bmp = placedBitmaps.get(p.id);
+    if (!bmp) {
+      bmp = new Image();
+      bmp.onload = () => { dirty = true; };
+      bmp.src = `/api/imagedata?doc=${doc.id}&id=${p.id}`;
+      placedBitmaps.set(p.id, bmp);
+    }
+    if (!bmp.complete || !bmp.naturalWidth) continue;
+    ctx.save();
+    ctx.translate(p.x + p.w / 2, p.y + p.h / 2);
+    ctx.rotate(p.r);
+    ctx.drawImage(bmp, -p.w / 2, -p.h / 2, p.w, p.h);
+    ctx.restore();
+  }
+}
+
+async function imagesLoop() {
+  for (;;) {
+    try {
+      if (doc && doc.kind === "notebook") {
+        const id = doc.id;
+        const r = await getJson(`/api/images?doc=${id}`);
+        if (!r.gone && doc && doc.id === id && r.version !== placedVersion) {
+          placedVersion = r.version; placed = r.images;
+          const live = new Set(placed.map(p => p.id));
+          for (const k of placedBitmaps.keys()) if (!live.has(k)) placedBitmaps.delete(k);
+          dirty = true;
+        }
+      }
+    } catch (e) { /* the changes loop reports connection problems */ }
+    await sleep(500);
+  }
+}
+
 // ------------------------------------------------------------------ data
 function addStroke(s) {
   const path = new Path2D();
@@ -209,7 +248,7 @@ async function loadDoc() {
   const changed = !doc || !d || d.id !== doc.id;
   const sameFile = doc && d && d.title === doc.title;
   doc = d; version = 0;
-  if (changed) { strokes.clear(); contentBottom = 0; images.clear(); }
+  if (changed) { strokes.clear(); contentBottom = 0; images.clear(); placed = []; placedVersion = -1; placedBitmaps.clear(); }
   el("empty").style.display = doc ? "none" : "flex";
   el("title").textContent = doc ? doc.title : "InkNotes Live";
   document.title = doc ? doc.title + " · InkNotes Live" : "InkNotes Live";
@@ -379,9 +418,7 @@ function uploadImageAt(file, x, y) {
     body: file,
   }).then(r => {
     if (!r.ok) throw new Error("" + r.status);
-    flashStatus("Image added — it appears here once the tablet saves (up to ~30s)", 4000);
-    // The thumbnail is rendered from the saved PDF, so force a fresh one once that's happened.
-    setTimeout(() => { reloadToken++; images.clear(); dirty = true; }, 31000);
+    flashStatus("Image added", 2000);
   }).catch(() => flashStatus("Couldn't send the image", 2500));
 }
 cv.addEventListener("dragenter", () => cv.classList.add("drop"));
@@ -417,6 +454,7 @@ addEventListener("resize", () => { resize(); clamp(); });
 resize();
 changesLoop();
 viewportLoop();
+imagesLoop();
 </script>
 </body>
 </html>

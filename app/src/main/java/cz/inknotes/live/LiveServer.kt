@@ -33,7 +33,8 @@ import kotlin.math.roundToInt
  * (tools/live-viewer.bat). Only adb (shell uid) and this app may connect.
  *
  * Routes: `/` viewer page, `/api/doc`, `/api/changes?doc=&since=` (long poll),
- * `/api/viewport`, `/api/page?doc=&i=&w=` (PDF page as PNG),
+ * `/api/viewport`, `/api/page?doc=&i=&w=` (PDF page as PNG, without annotations),
+ * `/api/images?doc=` (placed images' positions) and `/api/imagedata?doc=&id=` (one image's JPEG),
  * `POST /api/show?doc=&x=&y=&w=&h=` which moves the tablet's view (dragging its frame on the PC),
  * and `POST /api/image?doc=&x=&y=` (body: raw image bytes) which drops an image onto the document
  * at that document-space point, from a file dragged onto the viewer page.
@@ -59,6 +60,9 @@ object LiveServer {
     private val renderLock = Any()
     /** Renderer for the current document id; reopened when pages change (new id). */
     private var renderer: Pair<Int, PdfRenderer>? = null
+    private val imageLock = Any()
+    private var sharedImages: List<PlacedImage> = emptyList()
+    private var imagesVersion = 0L
 
     fun start(context: Context) {
         if (started) return
@@ -81,22 +85,43 @@ object LiveServer {
     /** A notebook/PDF was opened (or reopened after a page change). */
     fun openNotebook(title: String, file: File, pages: List<LiveShare.Page>, width: Float) {
         pdf = file
+        resetImages()
         share.open(title, "notebook", width, pages)
     }
 
     fun openSketch(title: String, pageWidth: Float) {
         pdf = null
+        resetImages()
         share.open(title, "sketch", pageWidth, emptyList())
     }
 
     fun close() {
         pdf = null
         canvas = null
+        resetImages()
         share.close()
     }
 
     /** Shares the canvas's current stroke list (call after every edit). */
     fun shareStrokes(v: InkCanvasView) = share.update(v.strokesSnapshot())
+
+    /**
+     * Shares the placed images (call after every edit). They are sent separately from the page
+     * PNGs because PdfRenderer's display mode does not draw annotations, which is how they're stored.
+     */
+    fun shareImages(v: InkCanvasView) {
+        val list = v.imagesSnapshot()
+        synchronized(imageLock) {
+            if (list.size == sharedImages.size && list.indices.all { list[it] === sharedImages[it] }) return
+            sharedImages = list
+            imagesVersion++
+        }
+    }
+
+    private fun resetImages() = synchronized(imageLock) { sharedImages = emptyList(); imagesVersion++ }
+
+    /** Stable across move/resize/rotate: those create a new PlacedImage but keep the same bytes. */
+    private fun imageId(img: PlacedImage) = System.identityHashCode(img.jpeg)
 
     /** Shares which part of the document the tablet shows. */
     fun shareViewport(v: InkCanvasView) {
@@ -116,6 +141,12 @@ object LiveServer {
 
     @Serializable
     private data class DocResponse(val doc: LiveShare.Doc?)
+
+    @Serializable
+    private data class ImageInfo(val id: Int, val x: Float, val y: Float, val w: Float, val h: Float, val r: Float)
+
+    @Serializable
+    private data class ImagesResponse(val version: Long, val images: List<ImageInfo>)
 
     private fun handle(socket: LocalSocket) {
         socket.use { s ->
@@ -179,6 +210,21 @@ object LiveServer {
                 // The document id changes whenever pages change, so the image can be cached.
                 respond(out, 200, "image/png", png, cacheable = true)
             }
+            "/api/images" -> {
+                val doc = q["doc"]?.toIntOrNull()
+                if (doc == null || share.currentDoc?.id != doc) return respond(out, 404, "text/plain", "document closed".toByteArray())
+                val (version, list) = synchronized(imageLock) { imagesVersion to sharedImages }
+                val items = list.map { ImageInfo(imageId(it), it.x, it.y, it.width, it.height, it.rotation) }
+                respondJson(out, json.encodeToString(ImagesResponse.serializer(), ImagesResponse(version, items)))
+            }
+            "/api/imagedata" -> {
+                val doc = q["doc"]?.toIntOrNull()
+                val id = q["id"]?.toIntOrNull()
+                val img = synchronized(imageLock) { sharedImages.firstOrNull { imageId(it) == id } }
+                if (doc == null || share.currentDoc?.id != doc || img == null) return respond(out, 404, "text/plain", "no such image".toByteArray())
+                // The bytes behind an id never change, so the browser may keep them.
+                respond(out, 200, "image/jpeg", img.jpeg, cacheable = true)
+            }
             else -> respond(out, 404, "text/plain", "not found".toByteArray())
         }
     }
@@ -212,9 +258,28 @@ object LiveServer {
         // Same default size convention as the on-tablet photo picker: a third of the page width.
         val width = current.pageWidth / 3f
         val height = width * loaded.bitmap.height / loaded.bitmap.width
+        // Clamp the drop point onto the nearest page: a page's PDF crop box clips anything outside
+        // it, so a drop that lands in the viewer's off-page margin (or the gap between pages) would
+        // otherwise save invisibly and silently never appear once the document is reopened.
+        val page = current.pages.minByOrNull {
+            when {
+                y < it.top -> it.top - y
+                y > it.top + it.height -> y - (it.top + it.height)
+                else -> 0f
+            }
+        }
+        val (cx, cy) = if (page != null) {
+            val minX = width / 2f
+            val maxX = (page.width - width / 2f).coerceAtLeast(minX)
+            val minY = page.top + height / 2f
+            val maxY = (page.top + page.height - height / 2f).coerceAtLeast(minY)
+            x.coerceIn(minX, maxX) to y.coerceIn(minY, maxY)
+        } else {
+            x to y
+        }
         v.post {
             if (share.currentDoc?.id == doc) {
-                v.addImage(PlacedImage(loaded.bitmap, loaded.jpeg, x - width / 2f, y - height / 2f, width, height))
+                v.addImage(PlacedImage(loaded.bitmap, loaded.jpeg, cx - width / 2f, cy - height / 2f, width, height))
             }
         }
         respondJson(out, "{}")
