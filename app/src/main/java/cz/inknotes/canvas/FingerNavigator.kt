@@ -15,6 +15,8 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
         fun onDoubleTap(x: Float, y: Float)
         /** A single finger tapped and lifted without panning (whether or not it becomes a double tap). */
         fun onTap(x: Float, y: Float) {}
+        /** Two fingers tapped together and lifted without panning (e.g. for a quick undo gesture). */
+        fun onTwoFingerTap(x: Float, y: Float) {}
     }
 
     private class Pt(var x: Float, var y: Float)
@@ -34,6 +36,12 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
     private var lastTapX = 0f
     private var lastTapY = 0f
 
+    // Tracks whether the centroid has drifted since a second finger joined, for two-finger-tap detection.
+    private var twoDownTime = 0L
+    private var twoDownX = 0f
+    private var twoDownY = 0f
+    private var twoMoved = false
+
     val isActive: Boolean get() = pointers.isNotEmpty()
 
     fun tracks(pointerId: Int) = pointerId in pointers
@@ -45,6 +53,10 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
         }
         pointers[pointerId] = Pt(x, y)
         maxPointers = maxOf(maxPointers, pointers.size)
+        if (pointers.size == 2) {
+            val (cx, cy, _) = centroidAndSpan()
+            twoDownTime = time; twoDownX = cx; twoDownY = cy; twoMoved = false
+        }
         resetReference()
     }
 
@@ -53,6 +65,10 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
         for ((id, p) in pointers) {
             val i = event.findPointerIndex(id)
             if (i >= 0) { p.x = event.getX(i); p.y = event.getY(i) }
+        }
+        if (pointers.size >= 2 && !twoMoved) {
+            val (cx, cy, _) = centroidAndSpan()
+            if (hypot(cx - twoDownX, cy - twoDownY) >= touchSlop) twoMoved = true
         }
         if (!moved) {
             val first = pointers.values.first()
@@ -83,6 +99,8 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
                 lastTapTime = time; lastTapX = downX; lastTapY = downY
             }
             listener.onTap(downX, downY)
+        } else if (maxPointers == 2 && !twoMoved && time - twoDownTime < TAP_TIMEOUT_MS) {
+            listener.onTwoFingerTap(twoDownX, twoDownY)
         }
     }
 

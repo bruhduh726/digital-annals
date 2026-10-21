@@ -283,10 +283,6 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             closing = closing,
             onDone = ::close,
             onSave = { if (canvas?.isDrawing == false && !busy) save() },
-            onClear = {
-                o.layout.slots.getOrNull(currentPage)?.let { canvas?.clearRange(it.top - o.layout.gap / 2, it.bottom + o.layout.gap / 2) }
-            },
-            clearLabel = "Clear page ${currentPage + 1} (undoable)",
             onInsertImage = { pickImage.launch("image/*") },
         )
         if (imageSelected) {

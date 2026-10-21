@@ -188,8 +188,6 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
             closing = closing,
             onDone = ::close,
             onSave = { if (canvas?.isDrawing == false) save() },
-            onClear = { canvas?.clearAll() },
-            clearLabel = "Clear sketch (undoable)",
             pageBackground = background,
             onPageBackground = { background = it; tools.prefs.background = it; if (loaded) { session.dirty = true; tools.saveState = SaveState.UNSAVED } },
         )

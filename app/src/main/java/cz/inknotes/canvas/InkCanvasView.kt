@@ -237,6 +237,10 @@ class InkCanvasView(
         override fun onTap(x: Float, y: Float) {
             onBackgroundTap?.invoke()
         }
+
+        override fun onTwoFingerTap(x: Float, y: Float) {
+            undo()
+        }
     })
 
     private val boundsCache = IdentityHashMap<Stroke, Box>()
@@ -283,20 +287,6 @@ class InkCanvasView(
         if (mode != Mode.NONE) return
         clearSelection()
         history.redo()
-    }
-
-    fun clearAll() {
-        if (mode != Mode.NONE) return
-        clearSelection()
-        history.clear()
-    }
-
-    /** Removes (undoably) the strokes whose bounds are centred within document y in [y0, y1]. */
-    fun clearRange(y0: Float, y1: Float) {
-        if (mode != Mode.NONE) return
-        clearSelection()
-        val inside = history.items.filter { s -> boundsOf(s)?.let { (it.yMin + it.yMax) / 2 in y0..y1 } == true }
-        if (inside.isNotEmpty()) history.remove(inside)
     }
 
     /** Redraws the background layer, e.g. when a page bitmap finished rendering. */

@@ -26,7 +26,6 @@ import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronLeft
-import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.HighlightAlt
@@ -152,7 +151,6 @@ class CanvasToolsState(context: Context) {
 /**
  * Floating toolbar, selection bar and pen dialogs over a canvas.
  * @param pageBackground sketch grid setting, or null when the page carries its own (PDF)
- * @param clearLabel text for the "clear" action in the settings dialog
  */
 @Composable
 fun BoxScope.CanvasTools(
@@ -161,8 +159,6 @@ fun BoxScope.CanvasTools(
     closing: Boolean,
     onDone: () -> Unit,
     onSave: () -> Unit,
-    onClear: () -> Unit,
-    clearLabel: String,
     pageBackground: PageBackground? = null,
     onPageBackground: (PageBackground) -> Unit = {},
     /** Shows the "insert image" button (notebooks only; null hides it, e.g. for sketches). */
@@ -305,11 +301,9 @@ fun BoxScope.CanvasTools(
             background = pageBackground,
             holdToStraighten = state.holdToStraighten,
             prediction = state.prediction,
-            clearLabel = clearLabel,
             onBackground = onPageBackground,
             onHoldToStraighten = { state.holdToStraighten = it; state.prefs.holdToStraighten = it },
             onPrediction = { state.prediction = it; state.prefs.usePrediction = it },
-            onClear = { onClear(); state.showSettings = false },
             onDismiss = { state.showSettings = false },
         )
     }
@@ -321,11 +315,9 @@ private fun SettingsDialog(
     background: PageBackground?,
     holdToStraighten: Boolean,
     prediction: Boolean,
-    clearLabel: String,
     onBackground: (PageBackground) -> Unit,
     onHoldToStraighten: (Boolean) -> Unit,
     onPrediction: (Boolean) -> Unit,
-    onClear: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
@@ -359,12 +351,6 @@ private fun SettingsDialog(
                 }
                 SwitchRow("Hold pen still to straighten line", holdToStraighten, onHoldToStraighten)
                 SwitchRow("Motion prediction", prediction, onPrediction)
-                HorizontalDivider()
-                TextButton(onClick = onClear) {
-                    Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                    Spacer(Modifier.width(8.dp))
-                    Text(clearLabel, color = MaterialTheme.colorScheme.error)
-                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
