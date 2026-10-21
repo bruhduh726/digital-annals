@@ -13,9 +13,12 @@ import android.util.Log
 import androidx.ink.strokes.Stroke
 import cz.inknotes.canvas.InkCanvasView
 import cz.inknotes.canvas.InkConvert
+import cz.inknotes.canvas.PlacedImage
+import cz.inknotes.ui.ImageInsert
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -30,8 +33,10 @@ import kotlin.math.roundToInt
  * (tools/live-viewer.bat). Only adb (shell uid) and this app may connect.
  *
  * Routes: `/` viewer page, `/api/doc`, `/api/changes?doc=&since=` (long poll),
- * `/api/viewport`, `/api/page?doc=&i=&w=` (PDF page as PNG), and
- * `POST /api/show?doc=&x=&y=&w=&h=` which moves the tablet's view (dragging its frame on the PC).
+ * `/api/viewport`, `/api/page?doc=&i=&w=` (PDF page as PNG),
+ * `POST /api/show?doc=&x=&y=&w=&h=` which moves the tablet's view (dragging its frame on the PC),
+ * and `POST /api/image?doc=&x=&y=` (body: raw image bytes) which drops an image onto the document
+ * at that document-space point, from a file dragged onto the viewer page.
  */
 object LiveServer {
 
@@ -39,6 +44,8 @@ object LiveServer {
     private const val TAG = "InkNotes"
     private const val SHELL_UID = 2000
     private const val POLL_MS = 20_000L
+    /** Generous cap on an uploaded image's size; [ImageInsert] downscales it anyway. */
+    private const val MAX_IMAGE_BYTES = 25_000_000
 
     val share = LiveShare<Stroke>(::shapeOf, firstDocId = ((System.currentTimeMillis() / 1000) % 1_000_000).toInt() * 100)
 
@@ -135,6 +142,13 @@ object LiveServer {
                     parts[0] == "GET" -> route(path, query, out)
                     // The custom header forces a CORS preflight, which other sites' pages cannot pass.
                     parts[0] == "POST" && path == "/api/show" && headers["x-inknotes"] == "1" -> show(query, out)
+                    parts[0] == "POST" && path == "/api/image" && headers["x-inknotes"] == "1" -> {
+                        val length = headers["content-length"]?.toIntOrNull()
+                        if (length == null || length !in 1..MAX_IMAGE_BYTES) {
+                            return respond(out, 400, "text/plain", "bad length".toByteArray())
+                        }
+                        addImage(query, readExactly(input, length), out)
+                    }
                     else -> respond(out, 405, "text/plain", "Method not allowed".toByteArray())
                 }
             }.onFailure { Log.w(TAG, "live viewer request failed", it) }
@@ -180,6 +194,32 @@ object LiveServer {
         respondJson(out, "{}")
     }
 
+    /** Drops an uploaded image onto the document, centred at the dropped document-space point. */
+    private fun addImage(q: Map<String, String>, body: ByteArray, out: OutputStream) {
+        val doc = q["doc"]?.toIntOrNull()
+        val x = q["x"]?.toFloatOrNull()
+        val y = q["y"]?.toFloatOrNull()
+        val v = canvas?.get()
+        val current = share.currentDoc
+        if (doc == null || x == null || y == null || !x.isFinite() || !y.isFinite() || v == null || current == null || current.id != doc) {
+            return respond(out, 404, "text/plain", "document closed".toByteArray())
+        }
+        // Images are only persisted for PDF notebooks; a sketch would show it live, then silently
+        // lose it on reload (SVG saves don't carry PlacedImages).
+        if (current.kind != "notebook") return respond(out, 400, "text/plain", "not a notebook".toByteArray())
+        val loaded = runCatching { ImageInsert.load(body) }
+            .getOrElse { return respond(out, 400, "text/plain", "bad image".toByteArray()) }
+        // Same default size convention as the on-tablet photo picker: a third of the page width.
+        val width = current.pageWidth / 3f
+        val height = width * loaded.bitmap.height / loaded.bitmap.width
+        v.post {
+            if (share.currentDoc?.id == doc) {
+                v.addImage(PlacedImage(loaded.bitmap, loaded.jpeg, x - width / 2f, y - height / 2f, width, height))
+            }
+        }
+        respondJson(out, "{}")
+    }
+
     private fun renderPage(docId: Int, file: File, index: Int, width: Int): ByteArray? = synchronized(renderLock) {
         val r = renderer?.takeIf { it.first == docId }?.second ?: run {
             renderer?.second?.let { runCatching { it.close() } }
@@ -209,6 +249,18 @@ object LiveServer {
             if (head.endsWith("\r\n\r\n") || head.endsWith("\n\n")) break
         }
         return head.lines().map { it.trim() }.filter { it.isNotEmpty() }.takeIf { it.isNotEmpty() }
+    }
+
+    /** Reads exactly [length] bytes (a POST body), throwing if the connection ends early. */
+    private fun readExactly(input: InputStream, length: Int): ByteArray {
+        val buf = ByteArray(length)
+        var off = 0
+        while (off < length) {
+            val n = input.read(buf, off, length - off)
+            if (n < 0) throw EOFException("connection closed after $off/$length bytes")
+            off += n
+        }
+        return buf
     }
 
     private fun parseQuery(q: String): Map<String, String> =

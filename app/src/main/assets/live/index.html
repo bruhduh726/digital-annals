@@ -25,6 +25,7 @@
   canvas.move { cursor: move; }
   canvas.nwse { cursor: nwse-resize; }
   canvas.nesw { cursor: nesw-resize; }
+  canvas.drop { box-shadow: inset 0 0 0 4px var(--accent); }
   #empty { position: fixed; inset: 44px 0 0 0; display: none; align-items: center; justify-content: center; color: var(--muted); font-size: 16px; text-align: center; }
   kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; background: #fff; font-size: 12px; }
   #help { color: var(--muted); font-size: 12px; white-space: nowrap; }
@@ -36,7 +37,7 @@
   <span id="title">InkNotes Live</span>
   <span id="status">Connecting…</span>
   <span class="spacer"></span>
-  <span id="help"><kbd>Wheel</kbd> scroll · <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> zoom · drag to pan · drag the blue frame to move the tablet · <kbd>F</kbd> fit · <kbd>T</kbd> follow</span>
+  <span id="help"><kbd>Wheel</kbd> scroll · <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> zoom · drag to pan · drag the blue frame to move the tablet · drop an image to insert it · <kbd>F</kbd> fit · <kbd>T</kbd> follow</span>
   <span id="page"></span>
   <button id="zoomOut" title="Zoom out (-)">−</button>
   <span id="zoom">100%</span>
@@ -60,6 +61,7 @@ let tablet = null;               // tablet's visible rect in document units
 let follow = false;
 const images = new Map();        // "page:bucket" -> HTMLImageElement
 let dirty = true;
+let reloadToken = 0;             // bumped to force a fresh page PNG after dropping an image
 const dpr = () => window.devicePixelRatio || 1;
 
 // ------------------------------------------------------------------ layout & view
@@ -112,7 +114,7 @@ function pageImage(i, page) {
   if (!img) {
     img = new Image();
     img.onload = () => { dirty = true; };
-    img.src = `/api/page?doc=${doc.id}&i=${i}&w=${bucket}`;
+    img.src = `/api/page?doc=${doc.id}&i=${i}&w=${bucket}&r=${reloadToken}`;
     images.set(key, img);
   }
   if (img.complete && img.naturalWidth) return img;
@@ -352,6 +354,34 @@ addEventListener("keydown", e => {
   else return;
   e.preventDefault();
 });
+// ------------------------------------------------------------------ dropping images
+function flashStatus(text, ms) {
+  setStatus(text, "live");
+  setTimeout(() => { if (doc) setStatus("Live", "live"); }, ms);
+}
+function acceptsDrop(e) { return doc && doc.kind === "notebook" && Array.from(e.dataTransfer.types || []).includes("Files"); }
+cv.addEventListener("dragenter", e => { if (acceptsDrop(e)) { e.preventDefault(); cv.classList.add("drop"); } });
+cv.addEventListener("dragover", e => { if (acceptsDrop(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
+cv.addEventListener("dragleave", e => { if (e.target === cv) cv.classList.remove("drop"); });
+cv.addEventListener("drop", e => {
+  cv.classList.remove("drop");
+  const file = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!doc || doc.kind !== "notebook" || !file || !file.type.startsWith("image/")) return;
+  e.preventDefault();
+  const x = toDocX(e.clientX), y = toDocY(e.clientY - 44);
+  flashStatus("Sending image…", 1500);
+  fetch(`/api/image?doc=${doc.id}&x=${x}&y=${y}`, {
+    method: "POST",
+    headers: { "X-InkNotes": "1", "Content-Type": file.type },
+    body: file,
+  }).then(r => {
+    if (!r.ok) throw new Error("" + r.status);
+    flashStatus("Image added — it appears here once the tablet saves (up to ~30s)", 4000);
+    // The thumbnail is rendered from the saved PDF, so force a fresh one once that's happened.
+    setTimeout(() => { reloadToken++; images.clear(); dirty = true; }, 31000);
+  }).catch(() => flashStatus("Couldn't send the image", 2500));
+});
+
 el("zoomIn").onclick = () => zoomAt(1.25, W() / 2, H() / 2);
 el("zoomOut").onclick = () => zoomAt(0.8, W() / 2, H() / 2);
 el("fit").onclick = () => { setFollow(false); fitWidth(); };
