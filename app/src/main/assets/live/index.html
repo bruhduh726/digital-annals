@@ -354,21 +354,24 @@ addEventListener("keydown", e => {
   else return;
   e.preventDefault();
 });
-// ------------------------------------------------------------------ dropping images
+// ------------------------------------------------------------------ dropping / pasting images
+// The browser's default for a dropped file is to navigate the tab to it; block that everywhere,
+// not just over the canvas, so a drop that (for any reason) isn't handled below never does that.
+addEventListener("dragenter", e => e.preventDefault());
+addEventListener("dragover", e => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+addEventListener("drop", e => e.preventDefault());
+
+let lastMouse = { x: W() / 2, y: H() / 2 };
+addEventListener("pointermove", e => { lastMouse = { x: e.clientX, y: e.clientY - 44 }; });
+
 function flashStatus(text, ms) {
   setStatus(text, "live");
   setTimeout(() => { if (doc) setStatus("Live", "live"); }, ms);
 }
-function acceptsDrop(e) { return doc && doc.kind === "notebook" && Array.from(e.dataTransfer.types || []).includes("Files"); }
-cv.addEventListener("dragenter", e => { if (acceptsDrop(e)) { e.preventDefault(); cv.classList.add("drop"); } });
-cv.addEventListener("dragover", e => { if (acceptsDrop(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
-cv.addEventListener("dragleave", e => { if (e.target === cv) cv.classList.remove("drop"); });
-cv.addEventListener("drop", e => {
-  cv.classList.remove("drop");
-  const file = e.dataTransfer.files && e.dataTransfer.files[0];
-  if (!doc || doc.kind !== "notebook" || !file || !file.type.startsWith("image/")) return;
-  e.preventDefault();
-  const x = toDocX(e.clientX), y = toDocY(e.clientY - 44);
+function uploadImageAt(file, x, y) {
+  if (!doc) return flashStatus("Open a notebook on the tablet first", 2500);
+  if (doc.kind !== "notebook") return flashStatus("Only notebooks (PDF) can hold images", 2500);
+  if (!file || !file.type.startsWith("image/")) return flashStatus("That's not an image", 2000);
   flashStatus("Sending image…", 1500);
   fetch(`/api/image?doc=${doc.id}&x=${x}&y=${y}`, {
     method: "POST",
@@ -380,6 +383,29 @@ cv.addEventListener("drop", e => {
     // The thumbnail is rendered from the saved PDF, so force a fresh one once that's happened.
     setTimeout(() => { reloadToken++; images.clear(); dirty = true; }, 31000);
   }).catch(() => flashStatus("Couldn't send the image", 2500));
+}
+cv.addEventListener("dragenter", () => cv.classList.add("drop"));
+cv.addEventListener("dragleave", e => { if (e.target === cv) cv.classList.remove("drop"); });
+cv.addEventListener("drop", e => {
+  cv.classList.remove("drop");
+  const file = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!file) return;
+  uploadImageAt(file, toDocX(e.clientX), toDocY(e.clientY - 44));
+});
+// Ctrl+V: paste an image file (e.g. copied in a file manager) or image clipboard data, at the
+// last known pointer position.
+addEventListener("paste", e => {
+  const cd = e.clipboardData;
+  if (!cd) return;
+  let file = cd.files && Array.from(cd.files).find(f => f.type.startsWith("image/"));
+  if (!file && cd.items) {
+    for (const item of cd.items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) { file = item.getAsFile(); break; }
+    }
+  }
+  if (!file) return;
+  e.preventDefault();
+  uploadImageAt(file, toDocX(lastMouse.x), toDocY(lastMouse.y));
 });
 
 el("zoomIn").onclick = () => zoomAt(1.25, W() / 2, H() / 2);
