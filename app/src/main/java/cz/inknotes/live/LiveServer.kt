@@ -100,6 +100,11 @@ object LiveServer {
         canvas = null
         resetImages()
         share.close()
+        // Don't keep the closed note's file and parsed document open until the next one.
+        synchronized(renderLock) {
+            renderer?.second?.let { runCatching { it.close() } }
+            renderer = null
+        }
     }
 
     /** Shares the canvas's current stroke list (call after every edit). */

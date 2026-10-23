@@ -258,6 +258,8 @@ class InkCanvasView(
             override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
                 history.add(strokes.values)
                 inProgress.removeFinishedStrokes(strokes.keys)
+                removeCallbacks(reclaimNative)
+                postDelayed(reclaimNative, RECLAIM_DELAY_MS)
             }
         })
         history.listener = {
@@ -1315,6 +1317,24 @@ class InkCanvasView(
     }
 
     companion object {
+        private const val RECLAIM_DELAY_MS = 500L
+        private val reclaimExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ink-reclaim").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+        }
+
+        /**
+         * Jetpack Ink 1.0.0's front-buffered renderer abandons a full-screen graphics buffer (~8 MB
+         * here) plus unclosed native handles per stroke, freed only when the GC finalizes them. With
+         * a tiny Java heap the GC rarely runs, so they piled up to gigabytes and got the app killed.
+         * Collecting shortly after writing pauses keeps that bounded.
+         */
+        private val reclaimNative = Runnable {
+            reclaimExecutor.execute {
+                Runtime.getRuntime().gc()
+                System.runFinalization()
+            }
+        }
+
         /** Logical sketch page width in document units. */
         const val SKETCH_PAGE_WIDTH = 1000f
 

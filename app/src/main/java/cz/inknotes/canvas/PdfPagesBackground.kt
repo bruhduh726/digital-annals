@@ -94,6 +94,9 @@ class PdfPagesBackground(
     }
 
     private fun requestBase(index: Int) {
+        // Already rendered: without this, prefetching a neighbour re-rendered it on every frame
+        // (each render redraws, which prefetches again), churning ~13 MB bitmaps at frame rate.
+        if (base.get(index) != null) return
         if (!pending.add(index)) return
         val scale = baseScale
         worker.execute {
