@@ -78,6 +78,8 @@ dependencies {
     implementation(libs.ink.geometry)
     implementation(libs.ink.rendering)
     implementation(libs.ink.strokes)
+    // Newer than ink pulls in: fixes render stalls when surfaces are recreated (window stuck after screen-off).
+    implementation(libs.graphics.core)
     implementation(libs.input.motionprediction)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)

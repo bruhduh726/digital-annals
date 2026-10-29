@@ -899,7 +899,7 @@ class InkCanvasView(
         val minY = minOf(y0, y1) - r
         val maxY = maxOf(y0, y1) + r
         val pointOnly = x0 == x1 && y0 == y1
-        val box = if (pointOnly) ImmutableBox.fromTwoPoints(minX, minY, maxX, maxY) else null
+        val box = if (pointOnly) ImmutableBox.fromTwoPoints(ImmutableVec(minX, minY), ImmutableVec(maxX, maxY)) else null
         val parallelogram = if (pointOnly) null else
             ImmutableParallelogram.fromSegmentAndPadding(
                 ImmutableSegment(ImmutableVec(x0, y0), ImmutableVec(x1, y1)), r,

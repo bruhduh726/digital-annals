@@ -4,7 +4,8 @@ kotlin = "2.2.21"
 composeBom = "2025.12.01"
 activityCompose = "1.12.2"
 coreKtx = "1.17.0"
-ink = "1.0.0"
+ink = "1.1.0-alpha10"
+graphicsCore = "1.1.0-beta01"
 motionPrediction = "1.0.0"
 junit = "4.13.2"
 serialization = "1.9.0"
@@ -26,6 +27,7 @@ ink-brush = { group = "androidx.ink", name = "ink-brush", version.ref = "ink" }
 ink-geometry = { group = "androidx.ink", name = "ink-geometry", version.ref = "ink" }
 ink-rendering = { group = "androidx.ink", name = "ink-rendering", version.ref = "ink" }
 ink-strokes = { group = "androidx.ink", name = "ink-strokes", version.ref = "ink" }
+graphics-core = { group = "androidx.graphics", name = "graphics-core", version.ref = "graphicsCore" }
 input-motionprediction = { group = "androidx.input", name = "input-motionprediction", version.ref = "motionPrediction" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "serialization" }
 androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycle" }
