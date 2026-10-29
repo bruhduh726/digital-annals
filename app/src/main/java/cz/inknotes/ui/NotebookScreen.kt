@@ -5,19 +5,27 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,7 +39,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -76,6 +86,15 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
     /** Rescue copy whose strokes are on the canvas; deleted after the next successful save. */
     var pendingRecovery by remember { mutableStateOf<String?>(null) }
     var saveError by remember { mutableStateOf<String?>(null) }
+    val positions = remember { NotePositions(context) }
+    /** True once the note is on screen, so a note closed while still opening keeps its saved position. */
+    var shown by remember { mutableStateOf(false) }
+    var pageMenu by remember { mutableStateOf(false) }
+
+    fun rememberPosition() {
+        val v = canvas
+        if (shown && v != null) positions.save(session.path, v)
+    }
 
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
 
@@ -103,8 +122,8 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         r?.let { SyncManager.syncFiles(context, listOf(it.path)) }
     }
 
-    /** Shows freshly opened content: pages, strokes, scroll limits. */
-    fun show(v: InkCanvasView, o: NotebookSession.Opened, scrollToPage: Int? = null) {
+    /** Shows freshly opened content: pages, strokes, scroll limits; then [scrollToPage] or the [restore]d view. */
+    fun show(v: InkCanvasView, o: NotebookSession.Opened, scrollToPage: Int? = null, restore: NotePositions.Position? = null) {
         val file = fs.localFile(session.path) ?: return toast("PDF must be a local file")
         v.canvasBackground = PdfPagesBackground(file, o.layout) { v.redrawBackground() }
         v.viewport.contentHeight = o.layout.totalHeight
@@ -116,11 +135,19 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         v.loadStrokes(o.strokes)
         v.loadImages(o.images)
         LiveServer.shareImages(v)
-        scrollToPage?.let { p -> o.layout.slots.getOrNull(p)?.let { v.scrollToDocY(it.top - 8f) } }
+        if (scrollToPage != null) o.layout.slots.getOrNull(scrollToPage)?.let { v.scrollToDocY(it.top - 8f) }
+        else restore?.let { v.showDocRect(it.x, it.y, it.width, it.height) }
         LiveServer.shareViewport(v)
         currentPage = o.layout.pageAt(v.centerDocY).coerceAtLeast(0)
         session.dirty = false
         tools.saveState = SaveState.SAVED
+        shown = true
+    }
+
+    fun goToPage(page: Int) {
+        val v = canvas ?: return
+        val slot = opened?.layout?.slots?.getOrNull(page) ?: return
+        v.scrollToDocY(slot.top - 8f)
     }
 
     fun save(immediateSync: Boolean = true, then: (Result<DocumentStore.SaveResult?>) -> Unit = {}) {
@@ -228,7 +255,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         delay(AUTOSAVE_MS)
         if (canvas?.isDrawing == false && !busy && !closing) save(immediateSync = false)
     }
-    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { rememberPosition(); save() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         val v = canvas
         if (v == null || opened == null || session.dirty || closing || busy) return@LifecycleEventEffect
@@ -247,6 +274,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
     }
     DisposableEffect(Unit) {
         onDispose {
+            rememberPosition()
             canvas?.canvasBackground = null
             LiveServer.close()
         }
@@ -274,7 +302,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                     }
                     v.onImageSelected = { imageSelected = it }
                     canvas = v
-                    v.post { show(v, o) }
+                    v.post { show(v, o, restore = positions.load(session.path)) }
                 }
             },
             update = { v -> tools.apply(v) },
@@ -309,15 +337,42 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             tonalElevation = 3.dp,
             shadowElevation = 4.dp,
         ) {
-            Row(Modifier.padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("${currentPage + 1} / ${o.layout.size}", style = MaterialTheme.typography.labelLarge)
-                Spacer(Modifier.width(6.dp))
+            Row(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                // The page counter opens a list of pages to jump to.
+                Box {
+                    TextButton(onClick = { pageMenu = true }, contentPadding = PaddingValues(start = 10.dp, end = 4.dp)) {
+                        Text("${currentPage + 1} / ${o.layout.size}", style = MaterialTheme.typography.labelLarge)
+                        Icon(Icons.Default.ArrowDropDown, contentDescription = "Go to page")
+                    }
+                    DropdownMenu(
+                        expanded = pageMenu,
+                        onDismissRequest = { pageMenu = false },
+                        modifier = Modifier.heightIn(max = 480.dp),
+                    ) {
+                        for (i in 0 until o.layout.size) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "Page ${i + 1}",
+                                        fontWeight = if (i == currentPage) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (i == currentPage) MaterialTheme.colorScheme.primary else Color.Unspecified,
+                                    )
+                                },
+                                onClick = { pageMenu = false; goToPage(i) },
+                            )
+                        }
+                    }
+                }
                 if (busy) CircularProgressIndicator(Modifier.padding(8.dp).size(20.dp), strokeWidth = 2.dp)
                 else {
                     ToolButton(Icons.Default.NoteAdd, "Add a page after this one", onClick = {
                         val after = currentPage
                         pageOperation(after + 1) { strokes, images -> session.insertPageAfter(after, strokes, images) }
                     })
+                    // Kept apart from "add page" so it isn't hit by accident.
+                    Spacer(Modifier.width(14.dp))
+                    VerticalDivider(Modifier.height(24.dp))
+                    Spacer(Modifier.width(14.dp))
                     ToolButton(Icons.Default.Delete, "Delete this page", enabled = o.layout.size > 1, onClick = { confirmDelete = true })
                 }
             }
