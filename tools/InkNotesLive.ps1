@@ -84,10 +84,24 @@ function Find-Adb {
     }
     if ($env:ANDROID_HOME) { $candidates += "$env:ANDROID_HOME\platform-tools\adb.exe" }
     $candidates += "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+    # Outside AppData\Local: tools run inside a packaged (MSIX) app see a private, redirected copy
+    # of AppData\Local, so an SDK installed from there is invisible to this launcher.
+    $candidates += "$env:USERPROFILE\tools\platform-tools\adb.exe"
+    $candidates += (Join-Path $DataDir "platform-tools\adb.exe")
     foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
     $onPath = Get-Command adb.exe -ErrorAction SilentlyContinue
     if ($onPath) { return $onPath.Source }
     return $null
+}
+
+function Install-PlatformTools {
+    # Google's standalone adb package (a few MB), for PCs without the Android SDK.
+    $zip = Join-Path $DataDir "platform-tools.zip"
+    New-Item -ItemType Directory -Force $DataDir | Out-Null
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -UseBasicParsing "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zip
+    Expand-Archive -Path $zip -DestinationPath $DataDir -Force
+    Remove-Item $zip -ErrorAction SilentlyContinue
 }
 
 function Open-Viewer {
@@ -112,10 +126,21 @@ if (-not $created) {
     exit 0
 }
 
+# The shortcuts point at this icon; recreate it if it's gone.
+if (-not (Test-Path $IconPath)) { try { Save-Icon } catch { } }
+
 $adb = Find-Adb
 if (-not $adb) {
-    [System.Windows.Forms.MessageBox]::Show("adb.exe was not found. Run tools\setup-windows.ps1 first.", "InkNotes Live") | Out-Null
-    exit 1
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+        "adb (the Android USB tool) was not found on this PC.`n`nDownload it from Google now (about 7 MB)?",
+        "InkNotes Live", "YesNo", "Question")
+    if ($answer -eq "Yes") {
+        try { Install-PlatformTools } catch {
+            [System.Windows.Forms.MessageBox]::Show("Download failed: $($_.Exception.Message)", "InkNotes Live") | Out-Null
+        }
+        $adb = Find-Adb
+    }
+    if (-not $adb) { exit 1 }
 }
 
 function Invoke-Adb([string[]]$adbArgs) {
