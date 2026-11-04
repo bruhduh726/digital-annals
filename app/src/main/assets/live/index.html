@@ -159,7 +159,6 @@ function draw() {
   const t = frameRect();
   if (t && !follow) {
     const active = frameDrag || hover;
-    if (active) { ctx.fillStyle = "rgba(30,136,229,.07)"; ctx.fillRect(t.x, t.y, t.width, t.height); }
     if (!frameDrag) ctx.setLineDash([8 / view.scale, 6 / view.scale]);
     ctx.lineWidth = 2 / view.scale;
     ctx.strokeStyle = "rgba(30,136,229,.9)";
