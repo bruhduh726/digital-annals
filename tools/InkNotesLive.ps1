@@ -3,9 +3,10 @@
 #   InkNotesLive.ps1                    run (normally started from the "InkNotes Live" shortcut)
 #   InkNotesLive.ps1 -InstallShortcut   create the Desktop and Start menu shortcuts
 #
-# While running, it waits for the tablet on USB, keeps the adb port forward alive (it is lost when
-# the cable is unplugged or the adb server restarts) and opens the viewer window once the tablet is
-# there. Double-click the tray icon to open the viewer again; right-click -> Quit to stop.
+# While running, it waits for the tablet (USB, or Wi-Fi with wireless debugging on), keeps the adb
+# port forward alive (it is lost when the cable is unplugged or the adb server restarts) and opens
+# the viewer window once the tablet is there. Double-click the tray icon to open the viewer again;
+# right-click -> Connect over Wi-Fi to type the tablet's address, or Quit to stop.
 param([switch]$InstallShortcut)
 
 $ErrorActionPreference = "Stop"
@@ -149,6 +150,42 @@ function Invoke-Adb([string[]]$adbArgs) {
     try { (& $adb @adbArgs 2>&1 | Out-String).Trim() } finally { $ErrorActionPreference = $old }
 }
 
+# ------------------------------------------------------------------ Wi-Fi (wireless debugging)
+# The tablet's wireless debugging address changes whenever it is switched on again, and adb's
+# own discovery (mDNS) is often blocked on Windows. So the address is learned while the tablet
+# is on USB, remembered, and reconnected to in the background; it can also be typed in.
+$WifiFile = Join-Path $DataDir "wifi-address.txt"
+$script:lastConnectTry = [DateTime]::MinValue
+
+function Get-WifiAddress { if (Test-Path $WifiFile) { (Get-Content $WifiFile -TotalCount 1).Trim() } else { "" } }
+function Set-WifiAddress([string]$a) { New-Item -ItemType Directory -Force $DataDir | Out-Null; Set-Content -Path $WifiFile -Value $a -Encoding ascii }
+
+function Start-Connect([string]$address) {
+    # adb connect can hang for seconds on an unreachable address: never wait for it here.
+    if (-not $address) { return }
+    $script:lastConnectTry = Get-Date
+    Start-Process -FilePath $adb -ArgumentList @("connect", $address) -WindowStyle Hidden | Out-Null
+}
+
+function Learn-WifiAddress([string]$usbSerial) {
+    # The tablet's Wi-Fi IP, and the port adbd listens on for wireless debugging (the only
+    # listening TCP port in the debugging range; a wrong guess just fails to connect).
+    $ip = Invoke-Adb @("-s", $usbSerial, "shell", "ip -4 addr show wlan0")
+    if ($ip -notmatch "inet (\d+\.\d+\.\d+\.\d+)/") { return }
+    $addr = $Matches[1]
+    $listening = Invoke-Adb @("-s", $usbSerial, "shell", "netstat -ltn")
+    $ports = [regex]::Matches($listening, "(?m)^tcp6?\s+\d+\s+\d+\s+(?:\[::\]|0\.0\.0\.0|::):(\d+)\s") |
+        ForEach-Object { [int]$_.Groups[1].Value } | Where-Object { $_ -ge 30000 -and $_ -le 50000 }
+    if (@($ports).Count -eq 1) { Set-WifiAddress "${addr}:$(@($ports)[0])" }
+}
+
+function Ask-WifiAddress {
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $prompt = "On the tablet: Settings > System > Developer options > Wireless debugging.`nType the 'IP address & Port' shown there:"
+    $a = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, "InkNotes Live over Wi-Fi", (Get-WifiAddress)).Trim()
+    if ($a -match "^\d+\.\d+\.\d+\.\d+:\d+$") { Set-WifiAddress $a; Start-Connect $a }
+}
+
 # ------------------------------------------------------------------ tray icon
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = [System.Drawing.Icon]::FromHandle((New-IconBitmap 32).GetHicon())
@@ -156,8 +193,9 @@ $tray.Text = "InkNotes Live: starting"
 $tray.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $menu.Items.Add("Open viewer", $null, { Open-Viewer }) | Out-Null
+$menu.Items.Add("Connect over Wi-Fi...", $null, { Ask-WifiAddress }) | Out-Null
 $menu.Items.Add("Quit", $null, {
-    Invoke-Adb @("forward", "--remove", "tcp:$Port") | Out-Null
+    Invoke-Adb @("forward", "--remove-all") | Out-Null
     $tray.Visible = $false
     [System.Windows.Forms.Application]::Exit()
 }) | Out-Null
@@ -166,23 +204,36 @@ $tray.add_MouseDoubleClick({ Open-Viewer })
 
 $script:state = ""
 $script:opened = $false
+$script:learnedFor = ""
 function Set-State([string]$state, [string]$text) {
     if ($script:state -eq $state) { return }
     $script:state = $state
     $tray.Text = "InkNotes Live: $text"
-    if ($state -eq "waiting") { $tray.ShowBalloonTip(4000, "InkNotes Live", "Waiting for the tablet. Connect it with USB debugging allowed.", "Info") }
+    if ($state -eq "waiting") { $tray.ShowBalloonTip(4000, "InkNotes Live", "Waiting for the tablet: USB, or Wi-Fi with wireless debugging on (right-click > Connect over Wi-Fi).", "Info") }
 }
 
 function Check {
-    $state = Invoke-Adb @("get-state")
-    if ($state -ne "device") {
-        if ($state -match "unauthorized") { Set-State "unauthorized" "allow USB debugging on the tablet" }
-        else { Set-State "waiting" "waiting for the tablet (USB)" }
+    # "serial<TAB>state" lines; Wi-Fi devices are "ip:port".
+    $devices = @((Invoke-Adb @("devices")) -split "`r?`n" | Where-Object { $_ -match "^(\S+)\s+(device|unauthorized)$" } |
+        ForEach-Object { [pscustomobject]@{ Serial = ($_ -split "\s+")[0]; State = ($_ -split "\s+")[1] } })
+    $usb = $devices | Where-Object { $_.State -eq "device" -and $_.Serial -notmatch ":" } | Select-Object -First 1
+    $wifi = $devices | Where-Object { $_.State -eq "device" -and $_.Serial -match ":" } | Select-Object -First 1
+    $target = if ($usb) { $usb } else { $wifi }
+    if (-not $target) {
+        if ($devices | Where-Object { $_.State -eq "unauthorized" }) { Set-State "unauthorized" "allow debugging on the tablet"; return }
+        Set-State "waiting" "waiting for the tablet (USB or Wi-Fi)"
+        if (((Get-Date) - $script:lastConnectTry).TotalSeconds -ge 20) { Start-Connect (Get-WifiAddress) }
         return
     }
+    if ($usb -and $script:learnedFor -ne $usb.Serial) { $script:learnedFor = $usb.Serial; Learn-WifiAddress $usb.Serial }
+    $serial = $target.Serial
     $list = Invoke-Adb @("forward", "--list")
-    if (-not $list.Contains($Forward)) { Invoke-Adb @("forward", "tcp:$Port", "localabstract:inknotes-live") | Out-Null }
-    Set-State "connected" "connected (double-click to open the viewer)"
+    if (-not ($list -split "`r?`n" | Where-Object { $_.StartsWith("$serial ") -and $_.Contains($Forward) })) {
+        Invoke-Adb @("forward", "--remove", "tcp:$Port") | Out-Null
+        Invoke-Adb @("-s", $serial, "forward", "tcp:$Port", "localabstract:inknotes-live") | Out-Null
+    }
+    $how = if ($usb) { "USB" } else { "Wi-Fi" }
+    Set-State "connected-$how" "connected over $how (double-click to open the viewer)"
     if (-not $script:opened) { $script:opened = $true; Open-Viewer }
 }
 
