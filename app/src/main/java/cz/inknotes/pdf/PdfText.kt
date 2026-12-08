@@ -27,6 +27,11 @@ internal object PdfText {
     fun rect(r: PDRectangle): String = "[${num(r.lowerLeftX)} ${num(r.lowerLeftY)} ${num(r.upperRightX)} ${num(r.upperRightY)}]"
 
     private fun write(v: COSBase?, ref: (COSBase?) -> PdfStructure.Ref?, sb: StringBuilder): Boolean {
+        // Objects created since loading are held directly but were written as their own objects.
+        if ((v is COSDictionary || v is COSArray) && ref(v) != null) {
+            sb.append(ref(v))
+            return true
+        }
         when (v) {
             null, is COSNull -> sb.append("null")
             is COSObject -> sb.append(ref(v) ?: return false)

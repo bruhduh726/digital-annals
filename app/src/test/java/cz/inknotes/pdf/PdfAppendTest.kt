@@ -204,4 +204,77 @@ class PdfAppendTest {
             assertTrue(!doc.getPage(1).hasContents())
         }
     }
+
+    private fun setBackground(bytes: ByteArray, st: PdfStructure, style: NotebookFactory.Style, mm: Float): Pair<ByteArray, PdfStructure> {
+        val out = ByteArrayOutputStream()
+        out.write(bytes)
+        val next = PdfAppend.setBackground(st, style, mm, out)
+        val result = out.toByteArray()
+        assertEquals(result.size.toLong(), next.length)
+        return result to next
+    }
+
+    private fun scan(bytes: ByteArray) = PDDocument.load(bytes).use { PdfStructure.scan(it, bytes.size.toLong())!! }
+
+    @Test
+    fun backgroundIsRestyledInPlaceForAllPages() {
+        val nb = NotebookFactory.create(NotebookFactory.Spec(pages = 2, style = NotebookFactory.Style.DOTS, spacingMm = 5f))
+        val st0 = scan(nb)
+        assertEquals(NotebookFactory.Style.DOTS, st0.background!!.style)
+        assertEquals(5f, st0.background!!.spacingMm, 0.01f)
+        // Insert a page, restyle, then strokes still append and the new style is read back.
+        val (v1, st1) = insert(nb, st0, 1)
+        val (v2, st2) = setBackground(v1, st1, NotebookFactory.Style.GRID, 7f)
+        strictlyValid(v2)
+        assertEquals(NotebookFactory.Style.GRID, st2.background!!.style)
+        val (v3, _, _) = append(v2, st2, PdfAppend.PageUpdate(2, listOf(PdfInk.Item.New(pageStroke(0)))))
+        strictlyValid(v3)
+        val st3 = scan(v3)
+        assertEquals(NotebookFactory.Style.GRID, st3.background!!.style)
+        assertEquals(7f, st3.background!!.spacingMm, 0.01f)
+        PDDocument.load(v3).use { doc ->
+            assertEquals(3, doc.numberOfPages)
+            assertEquals(listOf(stroke(0)), PdfInk.read(doc, 2))
+            val form = doc.getPage(2).resources.let { r -> r.getXObject(r.xObjectNames.first()) } as com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
+            val text = String(form.cosObject.createInputStream().readBytes(), Charsets.ISO_8859_1)
+            assertTrue(text, text.startsWith("0.82 0.86 0.9 RG"))
+        }
+    }
+
+    @Test
+    fun unmarkedBackgroundsAreRecognised() {
+        for ((style, mm) in listOf(NotebookFactory.Style.DOTS to 3f, NotebookFactory.Style.LINES to 7f, NotebookFactory.Style.GRID to 10f)) {
+            val nb = NotebookFactory.create(NotebookFactory.Spec(pages = 1, style = style, spacingMm = mm))
+            // As notebooks made before the marks: remove them.
+            val old = PDDocument.load(nb).use { doc ->
+                val res = doc.getPage(0).resources
+                val form = res.getXObject(res.xObjectNames.first()) as com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
+                form.cosObject.removeItem(NotebookFactory.STYLE_KEY)
+                form.cosObject.removeItem(NotebookFactory.SPACING_KEY)
+                ByteArrayOutputStream().also { doc.save(it) }.toByteArray()
+            }
+            val bg = scan(old).background!!
+            assertEquals(style, bg.style)
+            assertEquals(mm, bg.spacingMm, 0.01f)
+        }
+    }
+
+    @Test
+    fun blankNotebooksGetABackgroundThroughPdfBox() {
+        val nb = NotebookFactory.create(NotebookFactory.Spec(pages = 2, style = NotebookFactory.Style.BLANK))
+        assertEquals(NotebookFactory.Style.BLANK, scan(nb).background!!.style)
+        assertTrue(scan(nb).background!!.ref == null)
+        val (v1, st1) = pdfBoxSave(nb) { NotebookPages.setBackground(it, NotebookFactory.Style.LINES, 5f) }
+        strictlyValid(v1)
+        assertEquals(NotebookFactory.Style.LINES, st1.background!!.style)
+        // From now on the quick way works, and new pages share the background.
+        val (v2, st2) = setBackground(v1, st1, NotebookFactory.Style.DOTS, 3f)
+        val (v3, _) = insert(v2, st2, 1)
+        strictlyValid(v3)
+        PDDocument.load(v3).use { doc ->
+            assertEquals(3, doc.numberOfPages)
+            for (i in 0 until 3) assertTrue("page $i draws the background", doc.getPage(i).resources.xObjectNames.count() == 1)
+        }
+        assertEquals(NotebookFactory.Style.DOTS, scan(v3).background!!.style)
+    }
 }

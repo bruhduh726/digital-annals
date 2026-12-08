@@ -6,6 +6,7 @@ import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.cos.COSObject
 import com.tom_roush.pdfbox.cos.COSObjectKey
+import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.cos.COSString
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 
@@ -26,6 +27,8 @@ class PdfStructure(
     val pages: List<Page>,
     /** For appending a new page directly; null when the page tree is not a single flat node. */
     val tree: PageTree? = null,
+    /** The page pattern of an InkNotes notebook; null for other PDFs. */
+    val background: Background? = null,
 ) {
     data class Ref(val number: Long, val generation: Int) {
         override fun toString() = "$number $generation R"
@@ -56,6 +59,16 @@ class PdfStructure(
      */
     class PageTree(val node: Ref, val entries: String, val contents: Ref?, val resources: String?)
 
+    /**
+     * A notebook's page pattern: the Form XObject all pages draw ([ref], with its other dictionary
+     * entries as PDF text), replaced in place to restyle every page at once. [ref] is null for a
+     * notebook created blank, which has none yet.
+     */
+    class Background(val ref: Ref?, val entries: String?, val style: NotebookFactory.Style, val spacingMm: Float, val width: Float, val height: Float)
+
+    fun withBackground(b: Background, length: Long, startXref: Long, nextNumber: Long) =
+        PdfStructure(length, startXref, nextNumber, root, info, firstId, pages, tree, b)
+
     /** The structure after [a] was appended. */
     fun after(a: PdfAppend.Appended) = PdfStructure(
         length = a.length,
@@ -66,6 +79,7 @@ class PdfStructure(
         firstId = firstId,
         pages = pages.mapIndexed { i, p -> a.pages[i]?.let { Page(p.llx, p.ury, p.annotsRef, it, p.ref, p.mediaBox) } ?: p },
         tree = tree,
+        background = background,
     )
 
     /** True if a page can be inserted after any page by [PdfAppend.insertPage]. */
@@ -108,8 +122,36 @@ class PdfStructure(
                 firstId = ((trailer.getDictionaryObject(COSName.ID) as? COSArray)?.getObject(0) as? COSString)?.bytes,
                 pages = pages,
                 tree = tree?.first,
+                background = backgroundOf(doc, ref),
             )
         }
+
+        private fun backgroundOf(doc: PDDocument, ref: (COSBase?) -> Ref?): Background? {
+            if (!NotebookFactory.isNotebook(doc) || doc.numberOfPages == 0) return null
+            val first = doc.getPage(0)
+            val w = first.mediaBox.width
+            val h = first.mediaBox.height
+            val xobjects = (first.cosObject.getDictionaryObject(COSName.RESOURCES) as? COSDictionary)
+                ?.getDictionaryObject(COSName.XOBJECT) as? COSDictionary
+            val item = xobjects?.keySet()?.map { xobjects.getItem(it) }?.firstOrNull { item ->
+                val o = if (item is COSObject) item.getObject() else item
+                o is COSStream && o.getCOSName(COSName.SUBTYPE) == COSName.FORM
+            } ?: return Background(null, null, NotebookFactory.Style.BLANK, 5f, w, h)
+            val form = (if (item is COSObject) item.getObject() else item) as? COSStream ?: return null
+            val formRef = ref(item)?.takeIf { it.generation == 0 } ?: return null
+            val (style, spacing) = NotebookFactory.styleOf(form, { form.createInputStream().use { String(it.readBytes(), Charsets.ISO_8859_1) } }, h) ?: return null
+            val entries = StringBuilder()
+            for ((key, value) in form.entrySet()) {
+                if (key in BACKGROUND_REWRITTEN) continue
+                entries.append(PdfText.of(key) ?: return null).append(' ').append(PdfText.of(value, ref) ?: return null).append(' ')
+            }
+            return Background(formRef, entries.toString().trim(), style, spacing, w, h)
+        }
+
+        /** Entries written anew when a background is replaced (see [PdfAppend.setBackground]). */
+        private val BACKGROUND_REWRITTEN = setOf(
+            COSName.LENGTH, COSName.FILTER, COSName.DECODE_PARMS, NotebookFactory.STYLE_KEY, NotebookFactory.SPACING_KEY,
+        )
 
         /** The page tree if it is one /Pages node listing every page by reference, and the page references. */
         private fun treeOf(doc: PDDocument, ref: (COSBase?) -> Ref?): Pair<PageTree, List<Ref>>? {
@@ -137,7 +179,7 @@ class PdfStructure(
                 val first = doc.getPage(0).cosObject
                 val c = first.getItem(COSName.CONTENTS)
                 val bg = if (c is COSArray) (if (c.size() > 0) c.get(0) else null) else c
-                if (bg != null) contents = (if (bg is COSObject) ref(bg) else null) ?: return null
+                if (bg != null) contents = ref(bg) ?: return null
                 first.getItem(COSName.RESOURCES)?.let { resources = PdfText.of(it, ref) ?: return null }
             }
             return PageTree(node, entries.toString().trim(), contents, resources) to pageRefs

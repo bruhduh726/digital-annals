@@ -8,6 +8,7 @@ import cz.inknotes.canvas.InkConvert
 import cz.inknotes.canvas.PlacedImage
 import cz.inknotes.canvas.StrokeOps
 import cz.inknotes.model.InkBrush
+import cz.inknotes.pdf.NotebookFactory
 import cz.inknotes.pdf.NotebookIndex
 import cz.inknotes.pdf.NotebookPages
 import cz.inknotes.pdf.PageLayout
@@ -246,6 +247,38 @@ class NotebookSession(private val fs: VaultFs, path: String) {
         }
         layout = l
         return Opened(l, strokes.map { moved[it] ?: it }, images.map { movedImages[it] ?: it }, rotatedPages)
+    }
+
+    /** The notebook's page pattern; null when it cannot be changed (other PDFs, unusual files). */
+    val background: PdfStructure.Background? get() = structure?.background
+
+    /**
+     * Saves, then restyles every page's pattern. Normally the shared background is replaced by an
+     * appended update; true means the slow path was taken and the file must be reopened.
+     */
+    fun setBackground(style: NotebookFactory.Style, spacingMm: Float, strokes: List<Stroke>, images: List<PlacedImage>): Pair<DocumentStore.SaveResult, Boolean> {
+        save(strokes, images)
+        val st = structure
+        val file = fs.localFile(path)
+        if (st?.background?.ref == null || file == null || file.length() != st.length || store.changedSince(path, version)) {
+            return pageOperation { NotebookPages.setBackground(it, style, spacingMm) } to true
+        }
+        var after: PdfStructure? = null
+        val result = store.save(path, version) { out, conflict ->
+            if (conflict) {
+                load { doc, length, source ->
+                    NotebookPages.setBackground(doc, style, spacingMm)
+                    source().useRead { PdfSave.incremental(doc, it, length, out) }
+                }
+            } else {
+                file.inputStream().use { input -> copyExactly(input, out, st.length) }
+                after = PdfAppend.setBackground(st, style, spacingMm, out)
+            }
+        }
+        path = result.path
+        version = result.version
+        structure = after
+        return result to (after == null)
     }
 
     /** Deletes page [index] with its content (other pages are saved first). Reopen afterwards. */

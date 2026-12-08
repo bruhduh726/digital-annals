@@ -3,7 +3,9 @@ package cz.inknotes.ui
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -164,33 +166,39 @@ fun SketchScreen(session: SketchSession, appPrefs: AppPrefs, onClose: (GalleryMe
     DisposableEffect(Unit) { onDispose { LiveServer.close() } }
     BackHandler { close() }
 
-    Box(Modifier.fillMaxSize()) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                InkCanvasView(ctx).also { v ->
-                    tools.bind(v) {
-                        if (loaded) session.dirty = true
-                        LiveServer.shareStrokes(v)
-                    }
-                    v.onViewportChanged = { LiveServer.shareViewport(v) }
-                    canvas = v
-                }
-            },
-            update = { v ->
-                tools.apply(v)
-                v.pageBackground = background
-            },
-        )
-        CanvasTools(
+    Column(Modifier.fillMaxSize()) {
+        CanvasToolbar(
             state = tools,
             canvas = canvas,
             closing = closing,
             onDone = ::close,
             onSave = { if (canvas?.isDrawing == false) save() },
-            pageBackground = background,
-            onPageBackground = { background = it; tools.prefs.background = it; if (loaded) { session.dirty = true; tools.saveState = SaveState.UNSAVED } },
         )
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    InkCanvasView(ctx).also { v ->
+                        tools.bind(v) {
+                            if (loaded) session.dirty = true
+                            LiveServer.shareStrokes(v)
+                        }
+                        v.onViewportChanged = { LiveServer.shareViewport(v) }
+                        canvas = v
+                    }
+                },
+                update = { v ->
+                    tools.apply(v)
+                    v.pageBackground = background
+                },
+            )
+            CanvasOverlays(
+                state = tools,
+                canvas = canvas,
+                pageBackground = background,
+                onPageBackground = { background = it; tools.prefs.background = it; if (loaded) { session.dirty = true; tools.saveState = SaveState.UNSAVED } },
+            )
+        }
     }
 
     saveError?.let { msg ->

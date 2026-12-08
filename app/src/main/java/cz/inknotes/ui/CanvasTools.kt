@@ -8,6 +8,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -20,12 +21,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.HighlightAlt
@@ -33,7 +33,6 @@ import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.AlertDialog
@@ -46,6 +45,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -85,7 +85,6 @@ class CanvasToolsState(context: Context) {
     var canUndo by mutableStateOf(false)
     var canRedo by mutableStateOf(false)
     var selectionCount by mutableIntStateOf(0)
-    var expanded by mutableStateOf(true)
     var editingColor by mutableStateOf<Int?>(null)
     var editingSize by mutableStateOf<Int?>(null)
     var editingEraserSize by mutableStateOf(false)
@@ -110,8 +109,6 @@ class CanvasToolsState(context: Context) {
             if (saveState != SaveState.SAVING) saveState = SaveState.UNSAVED
             onEdited()
         }
-        // Touching the page with a finger (not drawing) gets the toolbar out of the way.
-        v.onBackgroundTap = { expanded = false }
     }
 
     /** Pushes the current tool settings into the canvas (call from AndroidView's update). */
@@ -149,89 +146,84 @@ class CanvasToolsState(context: Context) {
 }
 
 /**
- * Floating toolbar, selection bar and pen dialogs over a canvas.
- * @param pageBackground sketch grid setting, or null when the page carries its own (PDF)
+ * One-line toolbar above the canvas (it never covers the page, so it stays open). It scrolls
+ * sideways when the screen is too narrow; [trailing] (e.g. the page controls) stays at the end.
  */
 @Composable
-fun BoxScope.CanvasTools(
+fun CanvasToolbar(
     state: CanvasToolsState,
     canvas: InkCanvasView?,
     closing: Boolean,
     onDone: () -> Unit,
     onSave: () -> Unit,
-    pageBackground: PageBackground? = null,
-    onPageBackground: (PageBackground) -> Unit = {},
     /** Shows the "insert image" button (notebooks only; null hides it, e.g. for sketches). */
     onInsertImage: (() -> Unit)? = null,
+    trailing: @Composable RowScope.() -> Unit = {},
 ) {
-    Surface(
-        modifier = Modifier.align(Alignment.CenterStart).padding(start = 6.dp),
-        shape = RoundedCornerShape(14.dp),
-        tonalElevation = 3.dp,
-        shadowElevation = 4.dp,
-    ) {
-        if (!state.expanded) {
-            ToolButton(Icons.Default.Menu, "Show toolbar", onClick = { state.expanded = true })
-        } else {
-            Column(
-                Modifier.width(TOOLBAR_WIDTH).verticalScroll(rememberScrollState()).padding(4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+    Surface(Modifier.fillMaxWidth(), tonalElevation = 3.dp, shadowElevation = 3.dp) {
+        Row(Modifier.padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Section {
-                    ToolButton(Icons.Default.Check, "Done (save and close)", enabled = !closing, onClick = onDone)
-                    SaveButton(state.saveState, onClick = onSave)
-                }
-                Section {
-                    ToolButton(Icons.Default.Edit, "Pen", selected = state.tool == Tool.PEN, onClick = { state.tool = Tool.PEN })
-                    EraserButton(
-                        selected = state.tool == Tool.ERASER,
-                        onClick = { state.tool = Tool.ERASER },
-                        onLongClick = { state.editingEraserSize = true },
+                ToolButton(Icons.Default.Check, "Done (save and close)", enabled = !closing, onClick = onDone)
+                SaveButton(state.saveState, onClick = onSave)
+                Divider()
+                ToolButton(Icons.Default.Edit, "Pen", selected = state.tool == Tool.PEN, onClick = { state.tool = Tool.PEN })
+                EraserButton(
+                    selected = state.tool == Tool.ERASER,
+                    onClick = { state.tool = Tool.ERASER },
+                    onLongClick = { state.editingEraserSize = true },
+                )
+                ToolButton(Icons.Default.HorizontalRule, "Straight line", selected = state.tool == Tool.LINE, onClick = { state.tool = Tool.LINE })
+                ToolButton(Icons.Default.HighlightAlt, "Lasso select", selected = state.tool == Tool.SELECT, onClick = { state.tool = Tool.SELECT })
+                ToolButton(Icons.AutoMirrored.Filled.Undo, "Undo", enabled = state.canUndo, onClick = { canvas?.undo() })
+                ToolButton(Icons.AutoMirrored.Filled.Redo, "Redo", enabled = state.canRedo, onClick = { canvas?.redo() })
+                onInsertImage?.let { ToolButton(Icons.Default.Image, "Insert image", onClick = it) }
+                Divider()
+                state.sizes.forEachIndexed { i, size ->
+                    SizeDot(
+                        size = size,
+                        color = Color(state.colors[state.colorIndex]),
+                        selected = i == state.sizeIndex && state.tool != Tool.ERASER,
+                        onClick = { state.pickSize(i, canvas) },
+                        onLongClick = { state.editingSize = i },
                     )
-                    ToolButton(Icons.Default.HorizontalRule, "Straight line", selected = state.tool == Tool.LINE, onClick = { state.tool = Tool.LINE })
-                    ToolButton(Icons.Default.HighlightAlt, "Lasso select", selected = state.tool == Tool.SELECT, onClick = { state.tool = Tool.SELECT })
-                    ToolButton(Icons.AutoMirrored.Filled.Undo, "Undo", enabled = state.canUndo, onClick = { canvas?.undo() })
-                    ToolButton(Icons.AutoMirrored.Filled.Redo, "Redo", enabled = state.canRedo, onClick = { canvas?.redo() })
-                    onInsertImage?.let { ToolButton(Icons.Default.Image, "Insert image", onClick = it) }
                 }
                 Divider()
-                Section {
-                    state.sizes.forEachIndexed { i, size ->
-                        SizeDot(
-                            size = size,
-                            color = Color(state.colors[state.colorIndex]),
-                            selected = i == state.sizeIndex && state.tool != Tool.ERASER,
-                            onClick = { state.pickSize(i, canvas) },
-                            onLongClick = { state.editingSize = i },
-                        )
-                    }
-                }
-                Divider()
-                Section {
-                    state.colors.forEachIndexed { i, c ->
-                        ColorSwatch(
-                            color = Color(c),
-                            selected = i == state.colorIndex,
-                            onClick = { state.pickColor(i, canvas) },
-                            onLongClick = { state.editingColor = i },
-                        )
-                    }
-                }
-                Divider()
-                Section {
-                    ToolButton(
-                        if (state.locked) Icons.Default.Lock else Icons.Default.LockOpen,
-                        if (state.locked) "Unlock page position" else "Lock page position",
-                        selected = state.locked,
-                        onClick = { state.locked = !state.locked; state.prefs.locked = state.locked },
+                state.colors.forEachIndexed { i, c ->
+                    ColorSwatch(
+                        color = Color(c),
+                        selected = i == state.colorIndex,
+                        onClick = { state.pickColor(i, canvas) },
+                        onLongClick = { state.editingColor = i },
                     )
-                    ToolButton(Icons.Default.GridOn, "Page and pen settings", onClick = { state.showSettings = true })
-                    ToolButton(Icons.Default.ChevronLeft, "Hide toolbar", onClick = { state.expanded = false })
                 }
+                Divider()
+                ToolButton(
+                    if (state.locked) Icons.Default.Lock else Icons.Default.LockOpen,
+                    if (state.locked) "Unlock page position" else "Lock page position",
+                    selected = state.locked,
+                    onClick = { state.locked = !state.locked; state.prefs.locked = state.locked },
+                )
+                ToolButton(Icons.Default.GridOn, "Page and pen settings", onClick = { state.showSettings = true })
             }
+            trailing()
         }
     }
+}
 
+/**
+ * Selection bar and pen/page dialogs over the canvas.
+ * @param pageBackground the page pattern setting, or null when it cannot be changed (e.g. a PDF that is not a notebook)
+ */
+@Composable
+fun BoxScope.CanvasOverlays(
+    state: CanvasToolsState,
+    canvas: InkCanvasView?,
+    pageBackground: PageBackground? = null,
+    onPageBackground: (PageBackground) -> Unit = {},
+) {
     if (state.selectionCount > 0) {
         Surface(
             modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
@@ -365,21 +357,14 @@ private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
     }
 }
 
-private val TOOLBAR_WIDTH = 88.dp
 private val BUTTON = 40.dp
 
 /** Toolbar preview size of one sketch unit (roughly its on-screen size at fit width). */
 private const val PREVIEW_DP_PER_UNIT = 1.4f
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun Section(content: @Composable () -> Unit) {
-    FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, maxItemsInEachRow = 2) { content() }
-}
-
 @Composable
 private fun Divider() {
-    HorizontalDivider(Modifier.padding(vertical = 4.dp, horizontal = 6.dp))
+    VerticalDivider(Modifier.height(28.dp).padding(horizontal = 6.dp))
 }
 
 @Composable

@@ -49,19 +49,32 @@ object NotebookFactory {
     /** True for notebooks made by InkNotes (their pages share one background). */
     fun isNotebook(doc: PDDocument): Boolean = doc.documentInformation.creator == CREATOR
 
-    private fun background(doc: PDDocument, size: PDRectangle, style: Style, spacingMm: Float): PDFormXObject? {
+    /** The shared background of a new notebook, marked with its style so it can be changed later. */
+    internal fun background(doc: PDDocument, size: PDRectangle, style: Style, spacingMm: Float): PDFormXObject? {
         if (style == Style.BLANK) return null
         val form = PDFormXObject(doc)
         form.bBox = PDRectangle(size.width, size.height)
+        markStyle(form.cosObject, style, spacingMm)
+        form.cosObject.createOutputStream(COSName.FLATE_DECODE).use { it.write(backgroundContent(size.width, size.height, style, spacingMm)) }
+        return form
+    }
+
+    fun markStyle(dict: COSDictionary, style: Style, spacingMm: Float) {
+        dict.setName(STYLE_KEY, style.name)
+        dict.setFloat(SPACING_KEY, spacingMm)
+    }
+
+    /** The background's drawing instructions (uncompressed) for a page of [width] x [height] points. */
+    fun backgroundContent(width: Float, height: Float, style: Style, spacingMm: Float): ByteArray {
         val step = spacingMm * MM
         val sb = StringBuilder()
         when (style) {
             Style.DOTS -> {
                 sb.append("0.66 G\n1 J\n").append(DOT_DIAMETER_PT).append(" w\n")
                 var y = step / 2
-                while (y < size.height) {
+                while (y < height) {
                     var x = step / 2
-                    while (x < size.width) {
+                    while (x < width) {
                         val xs = fmt(x); val ys = fmt(y)
                         // A zero-length line with round caps is a dot.
                         sb.append(xs).append(' ').append(ys).append(" m ").append(xs).append(' ').append(ys).append(" l\n")
@@ -74,15 +87,15 @@ object NotebookFactory {
             Style.LINES, Style.GRID -> {
                 sb.append("0.82 0.86 0.9 RG\n").append(LINE_WIDTH_PT).append(" w\n")
                 // Lines from the top so the first line sits one step below the top edge.
-                var y = size.height - step
+                var y = height - step
                 while (y > step / 2) {
-                    sb.append("0 ").append(fmt(y)).append(" m ").append(fmt(size.width)).append(' ').append(fmt(y)).append(" l\n")
+                    sb.append("0 ").append(fmt(y)).append(" m ").append(fmt(width)).append(' ').append(fmt(y)).append(" l\n")
                     y -= step
                 }
                 if (style == Style.GRID) {
                     var x = step
-                    while (x < size.width) {
-                        sb.append(fmt(x)).append(" 0 m ").append(fmt(x)).append(' ').append(fmt(size.height)).append(" l\n")
+                    while (x < width) {
+                        sb.append(fmt(x)).append(" 0 m ").append(fmt(x)).append(' ').append(fmt(height)).append(" l\n")
                         x += step
                     }
                 }
@@ -90,9 +103,35 @@ object NotebookFactory {
             }
             Style.BLANK -> Unit
         }
-        form.cosObject.createOutputStream(COSName.FLATE_DECODE).use { it.write(sb.toString().toByteArray(Charsets.US_ASCII)) }
-        return form
+        return sb.toString().toByteArray(Charsets.US_ASCII)
     }
+
+    /**
+     * The style of an existing background: from its marks, or (notebooks made before they were
+     * marked) recognised from the drawing instructions [content] as written by [backgroundContent].
+     */
+    fun styleOf(dict: COSDictionary, content: () -> String, height: Float): Pair<Style, Float>? {
+        dict.getNameAsString(STYLE_KEY)?.let { name ->
+            val style = Style.entries.firstOrNull { it.name == name } ?: return null
+            return style to dict.getFloat(SPACING_KEY, 5f)
+        }
+        val text = content()
+        val first = Regex("""(-?[0-9.]+) (-?[0-9.]+) m""").find(text)?.groupValues ?: return null
+        return when {
+            text.startsWith("0.66 G") -> Style.DOTS to round(2 * first[1].toFloat() / MM)
+            text.startsWith("0.82 0.86 0.9 RG") -> {
+                // Vertical grid lines start at the bottom edge: "x 0 m".
+                val style = if (Regex("""(^|\n)[0-9.]+ 0 m """).containsMatchIn(text)) Style.GRID else Style.LINES
+                style to round((height - first[2].toFloat()) / MM)
+            }
+            else -> null
+        }
+    }
+
+    private fun round(mm: Float) = Math.round(mm * 10f) / 10f
+
+    internal val STYLE_KEY: COSName = COSName.getPDFName("InkNotesStyle")
+    internal val SPACING_KEY: COSName = COSName.getPDFName("InkNotesSpacing")
 
     private fun fmt(v: Float) = (Math.round(v * 100f) / 100f).toString()
 
@@ -126,6 +165,35 @@ object NotebookPages {
         doc.pages.insertAfter(page, ref)
         markChain(doc, page.cosObject)
         return page
+    }
+
+    /**
+     * Restyles a notebook's pages with PdfBox (when [PdfAppend.setBackground] cannot): replaces the
+     * shared background form's drawing, or gives a notebook created blank a form drawn first on
+     * every page. Flags what changed for an incremental save.
+     */
+    fun setBackground(doc: PDDocument, style: NotebookFactory.Style, spacingMm: Float) {
+        val first = doc.getPage(0)
+        val existing = first.resources?.let { res -> res.xObjectNames.map { res.getXObject(it) }.filterIsInstance<PDFormXObject>().firstOrNull() }
+        if (existing != null) {
+            val box = first.mediaBox
+            existing.cosObject.createOutputStream(COSName.FLATE_DECODE).use { it.write(NotebookFactory.backgroundContent(box.width, box.height, style, spacingMm)) }
+            NotebookFactory.markStyle(existing.cosObject, style, spacingMm)
+            existing.cosObject.isNeedToBeUpdated = true
+            // An incremental save only reaches changed objects through flagged parents.
+            for (page in doc.pages) {
+                markChain(doc, page.cosObject)
+                (page.cosObject.getItem(COSName.RESOURCES) as? com.tom_roush.pdfbox.cos.COSObject)?.let { (it.getObject() as? COSDictionary)?.isNeedToBeUpdated = true }
+            }
+            return
+        }
+        if (style == NotebookFactory.Style.BLANK) return
+        val form = NotebookFactory.background(doc, first.mediaBox, style, spacingMm)!!
+        for (page in doc.pages) {
+            PDPageContentStream(doc, page, PDPageContentStream.AppendMode.PREPEND, true).use { it.drawForm(form) }
+            markChain(doc, page.cosObject)
+            (page.cosObject.getItem(COSName.RESOURCES) as? com.tom_roush.pdfbox.cos.COSObject)?.let { (it.getObject() as? COSDictionary)?.isNeedToBeUpdated = true }
+        }
     }
 
     fun delete(doc: PDDocument, index: Int) {

@@ -119,7 +119,35 @@ object PdfAppend {
         val pages = structure.pages.toMutableList().apply {
             add(after + 1, PdfStructure.Page(box[0], box[3], PdfStructure.Ref(annotsNumber, 0), emptyList(), newPage, ref.mediaBox))
         }
-        return PdfStructure(w.position, xref, size, structure.root, structure.info, structure.firstId, pages, tree)
+        return PdfStructure(w.position, xref, size, structure.root, structure.info, structure.firstId, pages, tree, structure.background)
+    }
+
+    /**
+     * Restyles every page of a notebook by writing its shared background Form XObject again
+     * (same object number) with new drawing instructions. Requires [PdfStructure.background]
+     * with a form ([NotebookPages.addBackground] gives blank notebooks one). Returns the structure after the update.
+     */
+    fun setBackground(structure: PdfStructure, style: NotebookFactory.Style, spacingMm: Float, out: OutputStream): PdfStructure {
+        val bg = structure.background
+        val ref = bg?.ref ?: error("no background form to replace")
+        val w = Writer(out, structure.length, structure.nextNumber)
+        w.raw("\n")
+        val content = NotebookFactory.backgroundContent(bg.width, bg.height, style, spacingMm)
+        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION)
+        val data = try {
+            deflater.setInput(content); deflater.finish()
+            val buf = java.io.ByteArrayOutputStream(content.size / 4 + 64)
+            val chunk = ByteArray(8192)
+            while (!deflater.finished()) buf.write(chunk, 0, deflater.deflate(chunk))
+            buf.toByteArray()
+        } finally {
+            deflater.end()
+        }
+        val marks = "/InkNotesStyle /${style.name} /InkNotesSpacing ${InkAnnotation.num(spacingMm)}"
+        w.stream(ref.number, "${bg.entries} $marks", data)
+        val (xref, size) = finish(structure, w)
+        out.flush()
+        return structure.withBackground(PdfStructure.Background(ref, bg.entries, style, spacingMm, bg.width, bg.height), w.position, xref, size)
     }
 
     /** Writes the cross-reference section and trailer for what [w] wrote; returns its offset and /Size. */

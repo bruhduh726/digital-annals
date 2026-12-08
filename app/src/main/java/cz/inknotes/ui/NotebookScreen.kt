@@ -5,10 +5,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -47,6 +49,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import cz.inknotes.canvas.InkCanvasView
+import cz.inknotes.pdf.PdfStructure
+import cz.inknotes.canvas.PageBackground
+import cz.inknotes.canvas.BackgroundStyle
 import cz.inknotes.canvas.PdfPagesBackground
 import cz.inknotes.canvas.PlacedImage
 import cz.inknotes.live.LiveServer
@@ -90,6 +95,8 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
     /** True once the note is on screen, so a note closed while still opening keeps its saved position. */
     var shown by remember { mutableStateOf(false) }
     var pageMenu by remember { mutableStateOf(false) }
+    /** The notebook's page pattern for the settings dialog; null when it cannot be changed. */
+    var pageBackground by remember { mutableStateOf<PageBackground?>(null) }
 
     fun rememberPosition() {
         val v = canvas
@@ -139,9 +146,60 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         else restore?.let { v.showDocRect(it.x, it.y, it.width, it.height) }
         LiveServer.shareViewport(v)
         currentPage = o.layout.pageAt(v.centerDocY).coerceAtLeast(0)
+        pageBackground = session.background?.let(::pageBackgroundOf)
         session.dirty = false
         tools.saveState = SaveState.SAVED
         shown = true
+    }
+
+    /** Restyles the pages (saving first); the strokes stay as they are, only the pages are rendered again. */
+    fun changeBackground(b: PageBackground) {
+        val v = canvas ?: return
+        val o = opened ?: return
+        if (busy || v.isDrawing) return
+        val style = when (b.style) {
+            BackgroundStyle.NONE -> NotebookFactory.Style.BLANK
+            BackgroundStyle.DOTS -> NotebookFactory.Style.DOTS
+            BackgroundStyle.LINES -> NotebookFactory.Style.LINES
+            BackgroundStyle.GRID -> NotebookFactory.Style.GRID
+        }
+        busy = true
+        pageBackground = b
+        val strokes = v.strokesSnapshot()
+        val images = v.imagesSnapshot()
+        AppScope.launch {
+            val result = runCatching {
+                session.lock.withLock {
+                    val (r, reopen) = session.setBackground(style, b.spacingMm, strokes, images)
+                    r to (if (reopen) session.open() else null)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                busy = false
+                result.onSuccess { (r, reopened) ->
+                    if (reopened != null) {
+                        opened = reopened
+                        show(v, reopened)
+                    } else {
+                        val file = fs.localFile(session.path) ?: return@onSuccess
+                        v.canvasBackground = PdfPagesBackground(file, o.layout) { v.redrawBackground() }
+                        LiveServer.openNotebook(
+                            session.path.substringAfterLast('/'), file,
+                            o.layout.slots.map { LiveShare.Page(it.width, it.height, it.top) }, o.layout.width,
+                        )
+                        LiveServer.shareStrokes(v)
+                        LiveServer.shareImages(v)
+                        LiveServer.shareViewport(v)
+                        session.dirty = false
+                        tools.saveState = SaveState.SAVED
+                    }
+                    syncAfter(r)
+                }.onFailure {
+                    pageBackground = session.background?.let(::pageBackgroundOf)
+                    toast("Changing the page background failed: ${it.message ?: it.javaClass.simpleName}")
+                }
+            }
+        }
     }
 
     fun goToPage(page: Int) {
@@ -285,98 +343,97 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
     BackHandler { close() }
 
     val o = opened
-    Box(Modifier.fillMaxSize()) {
-        if (o == null) {
-            CircularProgressIndicator(Modifier.align(Alignment.Center))
-            return@Box
-        }
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                InkCanvasView(ctx, pageWidth = o.layout.width, unitsPerMm = NotebookFactory.MM).also { v ->
-                    tools.bind(v) {
-                        session.dirty = true
-                        LiveServer.shareStrokes(v)
-                        LiveServer.shareImages(v)
-                    }
-                    v.onViewportChanged = {
-                        currentPage = (opened?.layout?.pageAt(v.centerDocY) ?: 0).coerceAtLeast(0)
-                        LiveServer.shareViewport(v)
-                    }
-                    v.onImageSelected = { imageSelected = it }
-                    canvas = v
-                    v.post { show(v, o, restore = positions.load(session.path)) }
-                }
-            },
-            update = { v -> tools.apply(v) },
-        )
-        CanvasTools(
+    if (o == null) {
+        Box(Modifier.fillMaxSize()) { CircularProgressIndicator(Modifier.align(Alignment.Center)) }
+    } else Column(Modifier.fillMaxSize()) {
+        CanvasToolbar(
             state = tools,
             canvas = canvas,
             closing = closing,
             onDone = ::close,
             onSave = { if (canvas?.isDrawing == false && !busy) save() },
             onInsertImage = { pickImage.launch("image/*") },
-        )
-        if (imageSelected) {
-            Surface(
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
-                shape = RoundedCornerShape(22.dp),
-                tonalElevation = 3.dp,
-                shadowElevation = 4.dp,
-            ) {
-                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Image selected", style = MaterialTheme.typography.labelLarge)
-                    Spacer(Modifier.width(8.dp))
-                    TextButton(onClick = { confirmDeleteImage = true }) { Text("Delete") }
-                    TextButton(onClick = { canvas?.clearImageSelection() }) { Text("Done") }
+        ) {
+            // Page controls: position, add a page after this one, delete this page.
+            VerticalDivider(Modifier.height(28.dp).padding(horizontal = 6.dp))
+            // The page counter opens a list of pages to jump to.
+            Box {
+                TextButton(onClick = { pageMenu = true }, contentPadding = PaddingValues(start = 10.dp, end = 4.dp)) {
+                    Text("${currentPage + 1} / ${o.layout.size}", style = MaterialTheme.typography.labelLarge)
+                    Icon(Icons.Default.ArrowDropDown, contentDescription = "Go to page")
+                }
+                DropdownMenu(
+                    expanded = pageMenu,
+                    onDismissRequest = { pageMenu = false },
+                    modifier = Modifier.heightIn(max = 480.dp),
+                ) {
+                    for (i in 0 until o.layout.size) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "Page ${i + 1}",
+                                    fontWeight = if (i == currentPage) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (i == currentPage) MaterialTheme.colorScheme.primary else Color.Unspecified,
+                                )
+                            },
+                            onClick = { pageMenu = false; goToPage(i) },
+                        )
+                    }
                 }
             }
+            if (busy) CircularProgressIndicator(Modifier.padding(8.dp).size(20.dp), strokeWidth = 2.dp)
+            else {
+                ToolButton(Icons.Default.NoteAdd, "Add a page after this one", onClick = {
+                    val after = currentPage
+                    pageOperation(null) { strokes, images -> session.insertPageAfter(after, strokes, images) }
+                })
+                // Kept apart from "add page" so it isn't hit by accident.
+                Spacer(Modifier.width(14.dp))
+                VerticalDivider(Modifier.height(24.dp))
+                Spacer(Modifier.width(14.dp))
+                ToolButton(Icons.Default.Delete, "Delete this page", enabled = o.layout.size > 1, onClick = { confirmDelete = true })
+            }
         }
-        // Page bar: position, add a page after this one, delete this page.
-        Surface(
-            modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
-            shape = RoundedCornerShape(20.dp),
-            tonalElevation = 3.dp,
-            shadowElevation = 4.dp,
-        ) {
-            Row(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                // The page counter opens a list of pages to jump to.
-                Box {
-                    TextButton(onClick = { pageMenu = true }, contentPadding = PaddingValues(start = 10.dp, end = 4.dp)) {
-                        Text("${currentPage + 1} / ${o.layout.size}", style = MaterialTheme.typography.labelLarge)
-                        Icon(Icons.Default.ArrowDropDown, contentDescription = "Go to page")
-                    }
-                    DropdownMenu(
-                        expanded = pageMenu,
-                        onDismissRequest = { pageMenu = false },
-                        modifier = Modifier.heightIn(max = 480.dp),
-                    ) {
-                        for (i in 0 until o.layout.size) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        "Page ${i + 1}",
-                                        fontWeight = if (i == currentPage) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (i == currentPage) MaterialTheme.colorScheme.primary else Color.Unspecified,
-                                    )
-                                },
-                                onClick = { pageMenu = false; goToPage(i) },
-                            )
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    InkCanvasView(ctx, pageWidth = o.layout.width, unitsPerMm = NotebookFactory.MM).also { v ->
+                        tools.bind(v) {
+                            session.dirty = true
+                            LiveServer.shareStrokes(v)
+                            LiveServer.shareImages(v)
                         }
+                        v.onViewportChanged = {
+                            currentPage = (opened?.layout?.pageAt(v.centerDocY) ?: 0).coerceAtLeast(0)
+                            LiveServer.shareViewport(v)
+                        }
+                        v.onImageSelected = { imageSelected = it }
+                        canvas = v
+                        v.post { show(v, o, restore = positions.load(session.path)) }
                     }
-                }
-                if (busy) CircularProgressIndicator(Modifier.padding(8.dp).size(20.dp), strokeWidth = 2.dp)
-                else {
-                    ToolButton(Icons.Default.NoteAdd, "Add a page after this one", onClick = {
-                        val after = currentPage
-                        pageOperation(null) { strokes, images -> session.insertPageAfter(after, strokes, images) }
-                    })
-                    // Kept apart from "add page" so it isn't hit by accident.
-                    Spacer(Modifier.width(14.dp))
-                    VerticalDivider(Modifier.height(24.dp))
-                    Spacer(Modifier.width(14.dp))
-                    ToolButton(Icons.Default.Delete, "Delete this page", enabled = o.layout.size > 1, onClick = { confirmDelete = true })
+                },
+                update = { v -> tools.apply(v) },
+            )
+            CanvasOverlays(
+                state = tools,
+                canvas = canvas,
+                pageBackground = pageBackground,
+                onPageBackground = ::changeBackground,
+            )
+            if (imageSelected) {
+                Surface(
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    tonalElevation = 3.dp,
+                    shadowElevation = 4.dp,
+                ) {
+                    Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Image selected", style = MaterialTheme.typography.labelLarge)
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(onClick = { confirmDeleteImage = true }) { Text("Delete") }
+                        TextButton(onClick = { canvas?.clearImageSelection() }) { Text("Done") }
+                    }
                 }
             }
         }
@@ -449,3 +506,13 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         )
     }
 }
+
+private fun pageBackgroundOf(b: PdfStructure.Background) = PageBackground(
+    style = when (b.style) {
+        NotebookFactory.Style.BLANK -> BackgroundStyle.NONE
+        NotebookFactory.Style.DOTS -> BackgroundStyle.DOTS
+        NotebookFactory.Style.LINES -> BackgroundStyle.LINES
+        NotebookFactory.Style.GRID -> BackgroundStyle.GRID
+    },
+    spacingMm = b.spacingMm,
+)
