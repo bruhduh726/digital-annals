@@ -29,6 +29,8 @@ import androidx.compose.material.icons.automirrored.filled.ShowChart
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material.icons.outlined.Crop32
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.HighlightAlt
@@ -166,6 +168,8 @@ fun CanvasToolbar(
     onSave: () -> Unit,
     /** Shows the "insert image" button (notebooks only; null hides it, e.g. for sketches). */
     onInsertImage: (() -> Unit)? = null,
+    /** Shows the snippet tool and, with a snippet copied, its paste button (notebooks only). */
+    onPasteSnippet: (() -> Unit)? = null,
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
     Surface(Modifier.fillMaxWidth(), tonalElevation = 3.dp, shadowElevation = 3.dp) {
@@ -189,6 +193,10 @@ fun CanvasToolbar(
                 ToolButton(Icons.AutoMirrored.Filled.Undo, "Undo", enabled = state.canUndo, onClick = { canvas?.undo() })
                 ToolButton(Icons.AutoMirrored.Filled.Redo, "Redo", enabled = state.canRedo, onClick = { canvas?.redo() })
                 onInsertImage?.let { ToolButton(Icons.Default.Image, "Insert image", onClick = it) }
+                onPasteSnippet?.let { paste ->
+                    ToolButton(Icons.Default.ContentCut, "Snip a region", selected = state.tool == Tool.SNIP, onClick = { state.tool = Tool.SNIP })
+                    if (Snippets.current != null) ToolButton(Icons.Default.ContentPaste, "Paste snippet", onClick = paste)
+                }
                 Divider()
                 state.sizes.forEachIndexed { i, size ->
                     SizeDot(

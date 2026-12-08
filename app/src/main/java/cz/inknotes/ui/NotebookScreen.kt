@@ -54,6 +54,7 @@ import cz.inknotes.canvas.PageBackground
 import cz.inknotes.canvas.BackgroundStyle
 import cz.inknotes.canvas.PdfPagesBackground
 import cz.inknotes.canvas.PlacedImage
+import android.graphics.RectF
 import cz.inknotes.live.LiveServer
 import cz.inknotes.live.LiveShare
 import cz.inknotes.pdf.NotebookFactory
@@ -119,6 +120,37 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                 }.onFailure { toast("Couldn't add that image: ${it.message}") }
             }
         }
+    }
+
+    /** Copies a document region (page, images, ink) as the snippet to paste into any notebook. */
+    fun snip(region: RectF) {
+        val v = canvas ?: return
+        val bg = v.canvasBackground as? PdfPagesBackground ?: return
+        val scale = (SNIPPET_MAX_PX / maxOf(region.width(), region.height())).coerceAtMost(SNIPPET_MAX_SCALE)
+        AppScope.launch {
+            val copied = runCatching {
+                val bmp = withContext(Dispatchers.IO) { bg.renderRegion(region, scale) }
+                withContext(Dispatchers.Main) { v.drawRegion(android.graphics.Canvas(bmp), region, scale) }
+                withContext(Dispatchers.IO) { Snippets.copy(context, bmp, region.width(), region.height()) }
+            }
+            withContext(Dispatchers.Main) {
+                copied.onSuccess {
+                    Toast.makeText(context, "Snippet copied: paste it into any notebook", Toast.LENGTH_SHORT).show()
+                    tools.tool = InkCanvasView.Tool.SELECT
+                }.onFailure { toast("Couldn't copy the snippet: ${it.message}") }
+            }
+        }
+    }
+
+    /** Places the copied snippet at the centre of the view, at its original size (at most the page width), selected. */
+    fun pasteSnippet() {
+        val v = canvas ?: return
+        val s = Snippets.current ?: return
+        val maxWidth = (opened?.layout?.width ?: s.width) * 0.95f
+        val f = if (s.width > maxWidth) maxWidth / s.width else 1f
+        val w = s.width * f; val h = s.height * f
+        v.addImage(PlacedImage(s.image.bitmap, s.image.jpeg, v.centerDocX - w / 2f, v.centerDocY - h / 2f, w, h), select = true)
+        tools.tool = InkCanvasView.Tool.SELECT
     }
 
     /** Uploads after a save: at once, or ([immediate] false, autosaves) when writing pauses. */
@@ -295,6 +327,8 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         }
     }
 
+    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { Snippets.load(context) } }
+
     LaunchedEffect(session) {
         val result = withContext(Dispatchers.IO) {
             runCatching {
@@ -353,6 +387,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             onDone = ::close,
             onSave = { if (canvas?.isDrawing == false && !busy) save() },
             onInsertImage = { pickImage.launch("image/*") },
+            onPasteSnippet = ::pasteSnippet,
         ) {
             // Page controls: position, add a page after this one, delete this page.
             VerticalDivider(Modifier.height(28.dp).padding(horizontal = 6.dp))
@@ -409,6 +444,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                             LiveServer.shareViewport(v)
                         }
                         v.onImageSelected = { imageSelected = it }
+                        v.onSnip = ::snip
                         canvas = v
                         v.post { show(v, o, restore = positions.load(session.path)) }
                     }
@@ -516,3 +552,7 @@ private fun pageBackgroundOf(b: PdfStructure.Background) = PageBackground(
     },
     spacingMm = b.spacingMm,
 )
+
+/** Longest side of a snippet image in pixels, and its sharpest resolution (pixels per point, 288 dpi). */
+private const val SNIPPET_MAX_PX = 2000f
+private const val SNIPPET_MAX_SCALE = 4f

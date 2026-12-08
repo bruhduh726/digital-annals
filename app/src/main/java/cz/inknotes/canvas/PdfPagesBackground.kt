@@ -14,6 +14,7 @@ import android.util.Log
 import android.util.LruCache
 import cz.inknotes.pdf.PageLayout
 import java.io.File
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -163,6 +164,27 @@ class PdfPagesBackground(
             }
         }, DETAIL_TOKEN, android.os.SystemClock.uptimeMillis() + SETTLE_MS)
     }
+
+    /**
+     * The document [region] rendered at [scale] pixels per point, white between and around the
+     * pages (for the snippet tool). Blocks until done: call it off the main thread.
+     */
+    fun renderRegion(region: RectF, scale: Float): Bitmap = worker.submit(Callable {
+        val bmp = Bitmap.createBitmap(
+            (region.width() * scale).roundToInt().coerceAtLeast(1), (region.height() * scale).roundToInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888,
+        )
+        bmp.eraseColor(Color.WHITE)
+        for (slot in layout.visible(region.top, region.bottom)) {
+            renderer.openPage(slot.index).use { page ->
+                val m = Matrix().apply {
+                    setScale(slot.width / page.width * scale, slot.height / page.height * scale)
+                    postTranslate(-region.left * scale, (slot.top - region.top) * scale)
+                }
+                page.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            }
+        }
+        bmp
+    }).get()
 
     override fun release() {
         released = true

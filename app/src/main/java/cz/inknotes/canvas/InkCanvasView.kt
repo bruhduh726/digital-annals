@@ -71,9 +71,9 @@ class InkCanvasView(
     val unitsPerMm: Float = SKETCH_PAGE_WIDTH / SKETCH_PAGE_WIDTH_MM,
 ) : FrameLayout(context) {
 
-    enum class Tool { PEN, LINE, SHAPE, ERASER, SELECT }
+    enum class Tool { PEN, LINE, SHAPE, ERASER, SELECT, SNIP }
 
-    private enum class Mode { NONE, INK, LINE, SHAPE, ERASE, LASSO, MOVE, RESIZE, ROTATE, RESHAPE, IMAGE_DRAG }
+    private enum class Mode { NONE, INK, LINE, SHAPE, ERASE, LASSO, MOVE, RESIZE, ROTATE, RESHAPE, IMAGE_DRAG, SNIP }
 
     /** Whether an active RESIZE/ROTATE gesture is reshaping the stroke [selection] or [selectedImage]. */
     private enum class HandleTarget { NONE, STROKES, IMAGE }
@@ -119,6 +119,9 @@ class InkCanvasView(
 
     /** An image was selected or deselected (tap it, in Select mode, to select; Delete to remove). */
     var onImageSelected: ((Boolean) -> Unit)? = null
+
+    /** [Tool.SNIP] dragged out this document rectangle. */
+    var onSnip: ((RectF) -> Unit)? = null
 
     /** A placed image was added, moved or deleted. */
     var onImagesChanged: (() -> Unit)? = null
@@ -192,6 +195,9 @@ class InkCanvasView(
     private var reshapeHandle = -1
     private var shapeEditKey = 0L
     private var shapeEditCache: Shapes.Edit? = null
+
+    /** The region being snipped (document units), while [Mode.SNIP] runs. */
+    private val snipRect = RectF()
 
     // ERASE
     private val erasedInGesture = identitySet()
@@ -360,10 +366,41 @@ class InkCanvasView(
     /** Snapshot of the placed images in z-order. */
     fun imagesSnapshot(): List<PlacedImage> = images.items.toList()
 
-    /** Adds [image] on top, undoably. */
-    fun addImage(image: PlacedImage) {
+    /** Adds [image] on top, undoably; [select] it to move it right away. */
+    fun addImage(image: PlacedImage, select: Boolean = false) {
         if (mode != Mode.NONE) return
         images.add(listOf(image))
+        if (select) {
+            clearSelection()
+            selectedImage = image
+            onImageSelected?.invoke(true)
+            overlay.invalidate()
+        }
+    }
+
+    /**
+     * Draws the placed images and ink inside the document [region] onto [target], at [scale]
+     * pixels per document unit with the region's top-left at (0, 0) (for the snippet tool).
+     */
+    fun drawRegion(target: Canvas, region: RectF, scale: Float) {
+        val m = Matrix().apply { setTranslate(-region.left, -region.top); postScale(scale, scale) }
+        target.save()
+        target.concat(m)
+        for (img in images.items) {
+            if (!imageIntersects(img, region.left, region.top, region.right, region.bottom)) continue
+            target.save()
+            target.translate(img.centerX, img.centerY)
+            target.rotate(Math.toDegrees(img.rotation.toDouble()).toFloat())
+            imageDst.set(-img.width / 2f, -img.height / 2f, img.width / 2f, img.height / 2f)
+            target.drawBitmap(img.bitmap, null, imageDst, imagePaint)
+            target.restore()
+        }
+        for (stroke in history.items) {
+            val b = boundsOf(stroke) ?: continue
+            if (b.xMax < region.left || b.xMin > region.right || b.yMax < region.top || b.yMin > region.bottom) continue
+            renderer.draw(target, stroke, m)
+        }
+        target.restore()
     }
 
     val hasImageSelection: Boolean get() = selectedImage != null
@@ -670,6 +707,7 @@ class InkCanvasView(
             tool == Tool.SELECT -> Mode.LASSO
             tool == Tool.LINE -> Mode.LINE
             tool == Tool.SHAPE -> Mode.SHAPE
+            tool == Tool.SNIP -> Mode.SNIP
             else -> Mode.INK
         }
         grabbedHandle = handle
@@ -744,6 +782,10 @@ class InkCanvasView(
                 shapePreview = null
                 bands.markDirty(selection)
                 committed.invalidate()
+            }
+            Mode.SNIP -> {
+                val x = viewport.toDocX(startViewX); val y = viewport.toDocY(startViewY)
+                snipRect.set(x, y, x, y)
             }
             Mode.INK -> {
                 val brush = newBrush()
@@ -834,6 +876,12 @@ class InkCanvasView(
                 trackPen(event, index, x, y)
                 updateShape(x, y)
             }
+            Mode.SNIP -> {
+                val x0 = viewport.toDocX(startViewX); val y0 = viewport.toDocY(startViewY)
+                val x1 = viewport.toDocX(x); val y1 = viewport.toDocY(y)
+                snipRect.set(minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1))
+                overlay.invalidate()
+            }
             Mode.RESHAPE -> {
                 val edit = reshapeEdit ?: return
                 shapePreview = edit.reshape(reshapeHandle, viewport.toDocX(x), viewport.toDocY(y))
@@ -879,6 +927,9 @@ class InkCanvasView(
             Mode.LINE -> linePreview?.let { history.add(listOf(it)) }
             Mode.SHAPE -> shapePreview?.let { history.add(it) }
             Mode.RESHAPE -> finishReshape()
+            Mode.SNIP -> if (snipRect.width() * viewport.scale >= MIN_SNIP_PX && snipRect.height() * viewport.scale >= MIN_SNIP_PX) {
+                onSnip?.invoke(RectF(snipRect))
+            }
             Mode.INK -> activeStrokeId?.let { inProgress.finishStroke(event, activePointerId, it) }
             Mode.NONE -> Unit
         }
@@ -1379,6 +1430,11 @@ class InkCanvasView(
             if (linePreview != null || (mode == Mode.RESHAPE && reshapeEdit is Shapes.LineEdit && shapes != null)) drawAngleLabel(canvas)
             if (mode == Mode.RESHAPE && shapes != null) Shapes.recognize(shapes)?.let { drawShapeHandles(canvas, it) }
 
+            if (mode == Mode.SNIP) {
+                viewRect.set(viewport.toViewX(snipRect.left), viewport.toViewY(snipRect.top), viewport.toViewX(snipRect.right), viewport.toViewY(snipRect.bottom))
+                canvas.drawRect(viewRect, lassoFill)
+                canvas.drawRect(viewRect, lassoPaint)
+            }
             if (mode == Mode.LASSO && lasso.size > 1) {
                 lassoPath.rewind()
                 lassoPath.moveTo(viewport.toViewX(lasso.x(0)), viewport.toViewY(lasso.y(0)))
@@ -1577,6 +1633,7 @@ class InkCanvasView(
         private const val MAX_SCALE_FACTOR = 10f
         private const val COPY_OFFSET_PX = 24f
         private const val TAP_SELECT_PX = 10f
+        private const val MIN_SNIP_PX = 24f
         private const val GRID_WIDTH_MM = 0.25f
         private const val ARROW_MM = 2.5f
         private val PLOT_KINDS = setOf(Shapes.Kind.AXIS_X, Shapes.Kind.AXIS_Y, Shapes.Kind.GRID)
