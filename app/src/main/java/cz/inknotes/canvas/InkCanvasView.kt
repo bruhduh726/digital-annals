@@ -148,7 +148,8 @@ class InkCanvasView(
 
     private val committed = CommittedLayer(context)
     private val overlay = OverlayLayer(context)
-    private val inProgress = InProgressStrokesView(context)
+    /** Replaced by a fresh one whenever the window is hidden, see [onWindowVisibilityChanged]. */
+    private var inProgress = newInProgressView()
     private val predictor = MotionEventPredictor.newInstance(this)
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
@@ -252,16 +253,7 @@ class InkCanvasView(
     init {
         addView(committed, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(inProgress, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        inProgress.eagerInit()
-        inProgress.addFinishedStrokesListener(object : InProgressStrokesFinishedListener {
-            override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
-                history.add(strokes.values)
-                inProgress.removeFinishedStrokes(strokes.keys)
-                removeCallbacks(reclaimNative)
-                postDelayed(reclaimNative, RECLAIM_DELAY_MS)
-            }
-        })
+        attachInProgress()
         history.listener = {
             val live = identitySet().apply { addAll(history.items) }
             boundsCache.keys.retainAll(live)
@@ -483,6 +475,45 @@ class InkCanvasView(
     fun isPenNearby(): Boolean =
         penHovering || SystemClock.uptimeMillis() - lastPenHoverMs < PEN_NEARBY_GRACE_MS
 
+    private fun newInProgressView() = InProgressStrokesView(context).also { view ->
+        view.addFinishedStrokesListener(object : InProgressStrokesFinishedListener {
+            override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
+                history.add(strokes.values)
+                view.removeFinishedStrokes(strokes.keys)
+                removeCallbacks(reclaimNative)
+                postDelayed(reclaimNative, RECLAIM_DELAY_MS)
+            }
+        })
+    }
+
+    private fun attachInProgress() {
+        if (inProgress.parent != null) return
+        addView(inProgress, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        inProgress.eagerInit()
+    }
+
+    /**
+     * Ink's front-buffered SurfaceView sometimes never confirms its redraw after the screen was off
+     * for a while; the window then stays DRAW_PENDING behind the untouchable task snapshot and the
+     * app looks frozen. So it is dropped while the window is hidden and a fresh one is added only
+     * after the window's first frame is on screen, when nothing waits for it any more.
+     */
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) {
+            if (inProgress.parent == null) return
+            cancelGesture()
+            val old = inProgress
+            old.getFinishedStrokes().takeIf { it.isNotEmpty() }?.let { history.add(it.values) }
+            old.clearFinishedStrokesListeners()
+            removeView(old)
+            inProgress = newInProgressView()
+        } else if (inProgress.parent == null) {
+            viewTreeObserver.registerFrameCommitCallback { post { attachInProgress() } }
+            invalidate()
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         viewport.setViewSize(w.toFloat(), h.toFloat())
@@ -688,6 +719,7 @@ class InkCanvasView(
                 activeBrush = brush
                 lineStartX = viewport.toDocX(startViewX); lineStartY = viewport.toDocY(startViewY)
                 predictor.record(event!!)
+                attachInProgress() // the pen came down before the post-resume frame committed
                 activeStrokeId = inProgress.startStroke(event, activePointerId, brush, viewToDoc)
                 if (holdToStraighten) restartHoldTimer(startViewX, startViewY)
             }
