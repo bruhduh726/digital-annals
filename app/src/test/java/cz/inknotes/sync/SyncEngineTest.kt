@@ -30,14 +30,20 @@ class FakeRemote : RemoteFs {
         (1 until parts.size).map { parts.subList(0, it).joinToString("/") }
     }
 
+    /** Like Nextcloud: changes whenever anything below the folder changes. */
+    fun dirEtag(dir: String) = "d" + files.filterKeys { it.startsWith("$dir/") }.map { (p, v) -> p + v.second }.hashCode()
+
+    val listed = ArrayList<String>()
+
     override fun list(dir: String): List<RemoteEntry> {
+        listed += dir.trim('/')
         val d = dir.trim('/')
         if (d.isNotEmpty() && d !in allDirs()) throw RemoteNotFoundException(d)
         val prefix = if (d.isEmpty()) "" else "$d/"
         val childFiles = files.filterKeys { it.startsWith(prefix) && !it.removePrefix(prefix).contains('/') }
             .map { (p, v) -> RemoteEntry(p, false, v.second, v.first.size.toLong()) }
         val childDirs = allDirs().filter { it.startsWith(prefix) && it != d && !it.removePrefix(prefix).contains('/') }
-            .map { RemoteEntry(it, true, "d", 0) }
+            .map { RemoteEntry(it, true, dirEtag(it), 0) }
         return childFiles + childDirs
     }
 
@@ -75,7 +81,7 @@ class SyncEngineTest {
     private val remote = FakeRemote()
     private val store = MemorySyncStateStore()
     private val time = LocalDateTime.of(2026, 10, 14, 15, 0, 0)
-    private val all = listOf(SyncScope.Folder(""))
+    private val all = listOf(SyncScope.Mirror(""))
 
     @Before
     fun setUp() {
@@ -267,5 +273,139 @@ class SyncEngineTest {
         val r2 = engine().sync(all)
         assertEquals(listOf("b.svg"), r2.uploaded)
         assertEquals(0, r2.conflicts.size)
+    }
+
+    // --- On demand: the vault mirrors the whole Nextcloud, but only local/known files sync. ---
+
+    private val onDemand = listOf(SyncScope.Folder(""))
+
+    private fun open(path: String) = engine().sync(listOf(SyncScope.File(path)))
+
+    @Test
+    fun onDemandNeverDownloadsFilesOnlyOnTheServer() {
+        remote.put("Projects/A/report.docx", "doc")
+        remote.put("Projects/A/x.md", "X")
+        remote.put("Photos/2026/img.jpg", "jpg")
+        writeLocal("Notes/n.md", "N")
+        val r = engine().sync(onDemand)
+        assertEquals(listOf("Notes/n.md"), r.uploaded)
+        assertTrue(r.downloaded.isEmpty())
+        assertFalse(File(root, "Projects").exists())
+        assertEquals("N", remote.text("Notes/n.md"))
+        // Only the folders of local files were listed, not the whole tree.
+        assertFalse(remote.listed.any { it.startsWith("Projects") || it.startsWith("Photos") })
+    }
+
+    @Test
+    fun openingDownloadsAndThenTheFileSyncsBothWays() {
+        remote.put("Projects/A/x.md", "v1")
+        remote.put("Projects/A/other.md", "O")
+        assertEquals(listOf("Projects/A/x.md"), open("Projects/A/x.md").downloaded)
+        assertEquals("v1", readLocal("Projects/A/x.md"))
+
+        remote.put("Projects/A/x.md", "v2 from PC")
+        assertEquals(listOf("Projects/A/x.md"), engine().sync(onDemand).downloaded)
+        assertEquals("v2 from PC", readLocal("Projects/A/x.md"))
+
+        writeLocal("Projects/A/x.md", "v3 tablet")
+        assertEquals(listOf("Projects/A/x.md"), engine().sync(onDemand).uploaded)
+        assertEquals("v3 tablet", remote.text("Projects/A/x.md"))
+        assertFalse(File(root, "Projects/A/other.md").exists())
+    }
+
+    @Test
+    fun remoteDeletionOfATrackedFileDeletesItHere() {
+        remote.put("P/a.md", "A"); remote.put("P/b.md", "B")
+        open("P/a.md"); open("P/b.md")
+        remote.files.remove("P/a.md")
+        val r = engine().sync(onDemand)
+        assertEquals(listOf("P/a.md"), r.deletedLocal)
+        assertFalse(File(root, "P/a.md").exists())
+        // A whole folder deleted on the server.
+        remote.files.remove("P/b.md")
+        assertEquals(listOf("P/b.md"), engine().sync(onDemand).deletedLocal)
+    }
+
+    @Test
+    fun newLocalFileUploadsIntoAnyFolder() {
+        remote.put("Projects/A/existing.pdf", "E")
+        writeLocal("Projects/A/new.md", "new")
+        writeLocal("Projects/B/notebook.pdf", "nb")
+        val r = engine().sync(onDemand)
+        assertEquals(listOf("Projects/A/new.md", "Projects/B/notebook.pdf"), r.uploaded)
+        assertTrue(remote.dirs.contains("Projects/B"))
+        assertFalse(File(root, "Projects/A/existing.pdf").exists())
+    }
+
+    @Test
+    fun unchangedFoldersAreNotListedAgain() {
+        remote.put("Deep/er/still/x.md", "X")
+        remote.put("Other/big/tree.bin", "T")
+        open("Deep/er/still/x.md")
+        engine().sync(onDemand) // records the folder ETags
+        remote.listed.clear()
+        assertEquals(0, engine().sync(onDemand).changes)
+        assertEquals(listOf(""), remote.listed) // only the root
+
+        remote.put("Deep/er/still/x.md", "X2")
+        remote.listed.clear()
+        assertEquals(listOf("Deep/er/still/x.md"), engine().sync(onDemand).downloaded)
+        assertEquals(listOf("", "Deep", "Deep/er", "Deep/er/still"), remote.listed)
+
+        // Thorough (manual) syncs list the folders even when their ETags are unchanged.
+        remote.listed.clear()
+        engine().sync(onDemand, thorough = true)
+        assertEquals(listOf("", "Deep", "Deep/er", "Deep/er/still"), remote.listed)
+    }
+
+    @Test
+    fun newLocalNameThatAlreadyExistsOnTheServerKeepsBoth() {
+        remote.put("A/x.md", "X"); remote.put("A/y.md", "server y")
+        open("A/x.md")
+        engine().sync(onDemand) // folder A now looks unchanged
+        writeLocal("A/y.md", "tablet y")
+        val r = engine().sync(onDemand)
+        assertEquals(1, r.conflicts.size)
+        assertEquals("server y", remote.text("A/y.md"))
+        assertEquals("tablet y", remote.text(r.conflicts[0]))
+        assertEquals("server y", readLocal("A/y.md"))
+    }
+
+    @Test
+    fun failedDownloadIsRetriedEvenThoughItsFolderWasListed() {
+        remote.put("A/x.md", "v1")
+        open("A/x.md")
+        engine().sync(onDemand)
+        remote.put("A/x.md", "v2")
+        val failing = object : RemoteFs by remote {
+            override fun download(path: String) = throw RemoteException("network down")
+        }
+        assertEquals(1, SyncEngine(local, failing, store) { time }.sync(onDemand).errors.size)
+        assertEquals(listOf("A/x.md"), engine().sync(onDemand).downloaded)
+        assertEquals("v2", readLocal("A/x.md"))
+    }
+
+    @Test
+    fun offlineFolderIsMirroredAndTheRestIsOnDemand() {
+        remote.put("Notes/a.md", "A")
+        remote.put("Notes/sub/b.pdf", "B")
+        remote.put("Elsewhere/c.md", "C")
+        val r = engine().sync(listOf(SyncScope.Folder(""), SyncScope.Mirror("Notes")))
+        assertEquals(listOf("Notes/a.md", "Notes/sub/b.pdf"), r.downloaded)
+        assertFalse(File(root, "Elsewhere").exists())
+    }
+
+    @Test
+    fun onDemandMassDeletionStillNeedsConfirmation() {
+        for (i in 1..10) remote.put("P/s$i.md", "$i")
+        for (i in 1..10) open("P/s$i.md")
+        for (i in 1..8) remote.files.remove("P/s$i.md")
+        try {
+            engine().sync(onDemand)
+            fail("expected MassDeletionException")
+        } catch (e: SyncEngine.MassDeletionException) {
+            assertEquals(8, e.paths.size)
+        }
+        assertTrue(File(root, "P/s1.md").exists())
     }
 }

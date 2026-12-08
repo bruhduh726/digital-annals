@@ -107,7 +107,7 @@ fun HomeScreen(
                 )
             }
             when (tab) {
-                HomeTab.NOTES -> NotesBrowser(fs, prefs, notesDir, onNotesDir, onOpenNote)
+                HomeTab.NOTES -> NotesBrowser(fs, prefs, notesDir, onNotesDir, onOpenNote, onOpenSketch)
                 HomeTab.SKETCHES -> GalleryScreen(fs, prefs, thumbnails, message, onMessageShown, onOpenSketch, onNewSketch)
             }
         }
@@ -178,7 +178,7 @@ private fun SettingsDialog(
                 }
                 OutlinedTextField(
                     value = inkFolder, onValueChange = { inkFolder = it }, singleLine = true,
-                    label = { Text("Sketch folder in vault") }, isError = folderProblem != null,
+                    label = { Text("Sketch folder (in Nextcloud)") }, isError = folderProblem != null,
                     supportingText = { folderProblem?.let { Text(it) } },
                 )
                 HorizontalDivider()

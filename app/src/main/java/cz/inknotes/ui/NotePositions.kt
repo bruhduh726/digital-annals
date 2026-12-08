@@ -15,6 +15,19 @@ class NotePositions(context: Context) {
         return Position(p[0], p[1], p[2], p[3])
     }
 
+    /**
+     * Re-keys every note with [remap], once: the change and [marker] (a key no path can have) are
+     * committed together, so a crash never leaves positions half moved or moves them twice.
+     */
+    fun remapPathsOnce(marker: String, remap: (String) -> String) {
+        if (prefs.contains(marker)) return
+        val positions = prefs.all.filterValues { it is String }
+        val edit = prefs.edit()
+        positions.keys.forEach { edit.remove(it) }
+        positions.forEach { (k, v) -> edit.putString(remap(k), v as String) } // puts override the removals
+        edit.putBoolean(marker, true).commit()
+    }
+
     /** Remembers what [v] currently shows for the note at [path]. */
     fun save(path: String, v: InkCanvasView) {
         if (v.width == 0 || v.height == 0) return

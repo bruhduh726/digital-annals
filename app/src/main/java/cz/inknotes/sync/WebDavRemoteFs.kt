@@ -116,6 +116,7 @@ class WebDavRemoteFs(private val client: OkHttpClient, private val base: HttpUrl
                 isDirectory = isDir,
                 etag = normalizeEtag(text(props, "getetag") ?: ""),
                 size = text(props, "getcontentlength")?.toLongOrNull() ?: 0L,
+                modified = text(props, "getlastmodified")?.let(::parseHttpDate) ?: 0L,
             )
         }
         return result
@@ -138,9 +139,13 @@ class WebDavRemoteFs(private val client: OkHttpClient, private val base: HttpUrl
         private val XML = "application/xml; charset=utf-8".toMediaType()
         private val OCTET = "application/octet-stream".toMediaType()
         private const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:getcontentlength/><d:resourcetype/></d:prop></d:propfind>"""
+<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>"""
 
         fun normalizeEtag(etag: String) = etag.removePrefix("W/").trim('"')
+
+        private fun parseHttpDate(s: String): Long? = runCatching {
+            java.time.ZonedDateTime.parse(s, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+        }.getOrNull()
 
         private fun decode(s: String): String = URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
     }

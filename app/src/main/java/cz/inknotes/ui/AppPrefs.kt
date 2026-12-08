@@ -42,6 +42,16 @@ class AppPrefs(context: Context) {
         prefs.edit().putString(KEY_RECENT, list.joinToString("\n")).apply()
     }
 
+    /** Rewrites the stored vault paths with [remap], once: the change and [marker] are committed together. */
+    fun remapPathsOnce(marker: String, remap: (String) -> String) {
+        if (prefs.getBoolean(marker, false)) return
+        prefs.edit()
+            .putString(KEY_RECENT, recentNotes.map(remap).joinToString("\n"))
+            .putString(KEY_INK_FOLDER, remap(inkFolder))
+            .putBoolean(marker, true)
+            .commit()
+    }
+
     companion object {
         private const val KEY_MONOSPACE = "editor_monospace"
         private const val KEY_RECENT = "recent_notes"

@@ -37,9 +37,12 @@ ordinary files in one vault folder, synced two-way with Nextcloud by the app its
   last save failed). Documents also save 30 s after the last stroke, on Done/back and when the app
   goes to the background. If a save fails, the strokes stay on the page and a rescue copy is written
   to the app's private storage; opening the document again offers to restore the missing strokes.
-- **Sync**: Settings → Nextcloud sync. Choose the server folder that mirrors the vault and which
-  vault folders to sync. Syncs after each save and when the app opens; nothing is ever overwritten
-  (both versions are kept as `name (conflict …).ext`).
+- **Sync**: Settings → Nextcloud sync. The vault mirrors your whole Nextcloud on demand: the notes
+  browser lists every server folder, notes/notebooks/sketches are downloaded when opened (cloud
+  icon until then), other files are grayed out and never downloaded. Files on the tablet and
+  "folders kept on this tablet" (fully mirrored) sync after each save and when the app opens;
+  nothing is ever overwritten (both versions are kept as `name (conflict …).ext`). Vaults from
+  before this layout are moved once into `<old server folder>/…` on first start.
 
 ## Building on a new Windows computer
 

@@ -2,6 +2,7 @@ package cz.inknotes.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import android.os.Environment
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -65,7 +66,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** Nextcloud account, which server folder mirrors the vault, which folders sync, and when. */
+/** Nextcloud account (the vault mirrors the whole Nextcloud), folders kept complete on the tablet, and when to sync. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Unit) {
@@ -75,14 +76,12 @@ fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Uni
     val status by SyncManager.status.collectAsState()
 
     var account by remember { mutableStateOf(prefs.account) }
-    var remoteFolder by remember { mutableStateOf(prefs.remoteFolder) }
-    var folders by remember { mutableStateOf(prefs.syncedFolders) }
+    var folders by remember { mutableStateOf(prefs.offlineFolders) }
     var afterSave by remember { mutableStateOf(prefs.autoAfterSave) }
     var onResume by remember { mutableStateOf(prefs.autoOnResume) }
     var server by remember { mutableStateOf(prefs.server ?: suggestedServer()) }
     var loginState by remember { mutableStateOf<String?>(null) } // null = idle
     var loginError by remember { mutableStateOf<String?>(null) }
-    var browsingRemote by remember { mutableStateOf(false) }
     var addingFolder by remember { mutableStateOf(false) }
     val vaultInsideNextcloud = fs.rootDescription.contains("/Android/media/com.nextcloud.client/")
 
@@ -141,7 +140,7 @@ fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Uni
                         Text(
                             "If both the Nextcloud app and InkNotes sync the same files they create duplicate " +
                                 "conflict copies. Choose a separate folder (e.g. Internal storage/InkNotes) as the vault; " +
-                                "the first sync downloads your notes into it.",
+                                "your notes are downloaded into it when you open them.",
                         )
                         OutlinedButton(onClick = onChangeVault) { Text("Change vault folder…") }
                     }
@@ -179,29 +178,24 @@ fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Uni
 
             if (acc != null) {
                 HorizontalDivider()
-                Section("Server folder")
+                Section("Folders kept on this tablet")
                 Text(
-                    "The server folder whose contents mirror the vault.",
+                    "The notes browser shows your whole Nextcloud. Notes are downloaded when you open them and then stay " +
+                        "in sync, as does everything you create here. The folders below are kept complete: files added " +
+                        "on other devices are downloaded by every sync.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(remoteFolder?.let { "/$it" } ?: "Not chosen yet", Modifier.weight(1f))
-                    OutlinedButton(onClick = { browsingRemote = true }) { Text("Choose…") }
-                }
-
-                HorizontalDivider()
-                Section("Synced folders in the vault")
                 folders.sorted().forEach { f ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(12.dp))
-                        Text(if (f.isEmpty()) "Entire vault" else f, Modifier.weight(1f))
-                        IconButton(onClick = { folders = folders - f; prefs.syncedFolders = folders }) {
-                            Icon(Icons.Default.Close, "Stop syncing $f")
+                        Text(if (f.isEmpty()) "Entire Nextcloud" else "/$f", Modifier.weight(1f))
+                        IconButton(onClick = { folders = folders - f; prefs.offlineFolders = folders }) {
+                            Icon(Icons.Default.Close, "Stop keeping $f complete")
                         }
                     }
                 }
-                if (folders.isEmpty()) Text("Nothing is synced.", color = MaterialTheme.colorScheme.error)
+                if (folders.isEmpty()) Text("None: everything is downloaded on demand.", style = MaterialTheme.typography.bodySmall)
                 TextButton(onClick = { addingFolder = true }) { Text("Add folder…") }
 
                 HorizontalDivider()
@@ -211,7 +205,7 @@ fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Uni
 
                 HorizontalDivider()
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Button(enabled = prefs.isReady && !status.running && folders.isNotEmpty(), onClick = { SyncManager.syncAll(context, manual = true) }) {
+                    Button(enabled = prefs.isReady && !status.running, onClick = { SyncManager.syncAll(context, manual = true) }) {
                         Text("Sync now")
                     }
                     Spacer(Modifier.width(16.dp))
@@ -221,35 +215,26 @@ fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Uni
         }
     }
 
-    if (browsingRemote) {
+    if (addingFolder) {
         val a = account!!
         val remote = remember(a) { WebDavRemoteFs(NextcloudApi.authedClient(a.loginName, a.appPassword), NextcloudApi.davUrl(a.server, a.userId, "")) }
         FolderBrowserDialog(
-            title = "Server folder",
-            start = remoteFolder ?: "",
-            list = { dir -> remote.list(dir).filter { it.isDirectory && !it.name.startsWith('.') }.map { it.path } },
-            onDismiss = { browsingRemote = false },
-            onSelect = { chosen ->
-                prefs.remoteFolder = chosen
-                remoteFolder = chosen
-                browsingRemote = false
-            },
-        )
-    }
-    if (addingFolder) {
-        FolderBrowserDialog(
-            title = "Vault folder to sync",
+            title = "Folder to keep on this tablet",
             start = "",
-            list = { dir -> fs.list(dir).filter { it.isDirectory && !it.name.startsWith('.') }.map { it.path } },
+            list = { dir -> remote.list(dir).filter { it.isDirectory && !it.name.startsWith('.') }.map { it.path } },
             onDismiss = { addingFolder = false },
             onSelect = { chosen ->
-                // The whole vault replaces individual folders; a subfolder of a synced folder is redundant.
+                if (chosen.isEmpty()) {
+                    // That would download the whole Nextcloud.
+                    Toast.makeText(context, "Choose a folder", Toast.LENGTH_SHORT).show()
+                    return@FolderBrowserDialog
+                }
+                // A subfolder of a kept folder is redundant.
                 folders = when {
-                    chosen.isEmpty() -> setOf("")
-                    folders.any { it.isEmpty() || chosen.startsWith("$it/") || chosen == it } -> folders
+                    folders.any { chosen.startsWith("$it/") || chosen == it } -> folders
                     else -> folders.filterNot { it.startsWith("$chosen/") }.toSet() + chosen
                 }
-                prefs.syncedFolders = folders
+                prefs.offlineFolders = folders
                 addingFolder = false
             },
         )

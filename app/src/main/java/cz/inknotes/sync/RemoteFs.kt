@@ -1,7 +1,18 @@
 package cz.inknotes.sync
 
-/** A file or folder on the server. [path] is relative to the synced remote root, forward slashes. */
-data class RemoteEntry(val path: String, val isDirectory: Boolean, val etag: String, val size: Long) {
+/**
+ * A file or folder on the server. [path] is relative to the synced remote root, forward slashes.
+ * A folder's ETag changes whenever anything below it changes (Nextcloud propagates them upwards).
+ */
+@kotlinx.serialization.Serializable
+data class RemoteEntry(
+    val path: String,
+    val isDirectory: Boolean,
+    val etag: String,
+    val size: Long,
+    /** Last modified, epoch milliseconds (0 if unknown); only for display. */
+    val modified: Long = 0L,
+) {
     val name: String get() = path.substringAfterLast('/')
 }
 

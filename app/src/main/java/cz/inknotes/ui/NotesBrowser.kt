@@ -21,6 +21,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Notes
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.alpha
+import cz.inknotes.sync.BrowserItem
+import cz.inknotes.sync.BrowserListing
+import cz.inknotes.sync.FileKinds
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
@@ -72,7 +79,12 @@ import cz.inknotes.vault.VaultFs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** Vault folders and Markdown notes: browse, search by name, recent notes, create/rename/delete. */
+/**
+ * The whole Nextcloud, folder by folder: what is on this device merged with the server's listing
+ * (the last one is cached for offline use). Notes, notebooks and sketches only on the server are
+ * marked and downloaded when opened; other files are grayed out and never downloaded. Also search
+ * by name (files on this device), recent notes, create/rename/move/delete.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun NotesBrowser(
@@ -81,10 +93,12 @@ fun NotesBrowser(
     dir: String,
     onDirChange: (String) -> Unit,
     onOpenNote: (String) -> Unit,
+    onOpenSketch: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val syncStatus by SyncManager.status.collectAsState()
-    var entries by remember { mutableStateOf<List<VaultEntry>?>(null) }
+    var entries by remember { mutableStateOf<List<BrowserItem>?>(null) }
+    var serverProblem by remember { mutableStateOf<String?>(null) }
     var allNotes by remember { mutableStateOf<List<VaultEntry>?>(null) }
     var reload by remember { mutableIntStateOf(0) }
     var searching by remember { mutableStateOf(false) }
@@ -100,11 +114,19 @@ fun NotesBrowser(
         onPauseOrDispose { }
     }
     LaunchedEffect(syncStatus.finishedAt) { if (syncStatus.finishedAt != 0L) reload++ }
+    LaunchedEffect(dir) { entries = null }
     LaunchedEffect(dir, reload) {
-        entries = withContext(Dispatchers.IO) {
-            runCatching { fs.list(dir) }.getOrElse { emptyList() }
-                .filter { !SyncEngine.isIgnored(it.path) && (it.isDirectory || isNoteFile(it.name)) }
-                .sortedWith(compareBy<VaultEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
+        withContext(Dispatchers.IO) {
+            val cache = SyncManager.listingCache(context)
+            val tracked = runCatching { SyncManager.trackedPaths(context) }.getOrDefault(emptySet())
+            fun local() = runCatching { fs.list(dir) }.getOrElse { emptyList() }
+            entries = BrowserListing.merge(local(), cache?.load(dir), tracked)
+            val fresh = runCatching { SyncManager.listRemote(context, dir) }
+            fresh.getOrNull()?.let { listing ->
+                runCatching { cache?.save(dir, listing) }
+                entries = BrowserListing.merge(local(), listing, tracked)
+            }
+            serverProblem = fresh.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
         }
     }
     LaunchedEffect(searching, reload) {
@@ -136,7 +158,7 @@ fun NotesBrowser(
                         Column {
                             Text(if (dir.isEmpty()) "Notes" else dir.substringAfterLast('/'))
                             Text(
-                                if (dir.isEmpty()) fs.rootDescription.substringAfterLast('/') else dir,
+                                if (dir.isEmpty()) "Nextcloud" else dir,
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
@@ -177,19 +199,38 @@ fun NotesBrowser(
                     item { HorizontalDivider(Modifier.padding(vertical = 4.dp)) }
                 }
             }
+            serverProblem?.let { item { Hint("Server not reachable ($it); showing the last known listing.") } }
             val list = entries.orEmpty()
-            items(list, key = { it.path }) { e ->
+            items(list, key = { it.path }) { item ->
+                val e = item.local
                 Box {
                     EntryRow(
-                        icon = if (e.isDirectory) Icons.Default.Folder else noteIcon(e.name),
-                        title = if (e.isDirectory) e.name else displayName(e.name),
-                        subtitle = if (e.isDirectory) null else relativeTime(e.stamp.mtime),
-                        conflict = FileNames.isConflictCopy(e.name),
-                        onClick = { if (e.isDirectory) onDirChange(e.path) else onOpenNote(e.path) },
-                        onLongClick = { menuFor = e },
+                        icon = when {
+                            item.isDirectory -> Icons.Default.Folder
+                            item.editable -> noteIcon(item.name)
+                            else -> Icons.AutoMirrored.Filled.InsertDriveFile
+                        },
+                        title = if (item.isDirectory || !item.editable) item.name else displayName(item.name),
+                        subtitle = if (item.isDirectory) null else item.modified.takeIf { it > 0 }?.let(::relativeTime),
+                        conflict = FileNames.isConflictCopy(item.name),
+                        enabled = item.editable,
+                        cloud = item.cloudOnly && !item.isDirectory && item.editable,
+                        onClick = {
+                            when {
+                                item.isDirectory -> onDirChange(item.path)
+                                !item.editable -> Toast.makeText(context, "Digital Annals can't open this kind of file", Toast.LENGTH_SHORT).show()
+                                FileKinds.isSvg(item.name) -> onOpenSketch(item.path)
+                                else -> onOpenNote(item.path)
+                            }
+                        },
+                        onLongClick = e?.let { { menuFor = it } },
                     )
-                    DropdownMenu(expanded = menuFor == e, onDismissRequest = { menuFor = null }) {
-                        DropdownMenuItem(text = { Text("Rename…") }, onClick = { menuFor = null; renaming = e })
+                    if (e != null) DropdownMenu(expanded = menuFor == e, onDismissRequest = { menuFor = null }) {
+                        // A folder that is also on the server may hold files not on this device, which a
+                        // rename here would leave behind; inside an offline folder everything is here.
+                        if (!e.isDirectory || item.remote == null || inOfflineFolder(context, e.path)) {
+                            DropdownMenuItem(text = { Text("Rename…") }, onClick = { menuFor = null; renaming = e })
+                        }
                         if (!e.isDirectory) {
                             DropdownMenuItem(text = { Text("Move to folder…") }, onClick = { menuFor = null; moving = e })
                         }
@@ -207,7 +248,10 @@ fun NotesBrowser(
             creating = null
             runCatching { fs.mkdirs(path) }
                 .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
-                .onSuccess { onDirChange(path) }
+                .onSuccess {
+                    SyncManager.createRemoteFolder(context, path)
+                    onDirChange(path)
+                }
         }
         true -> NewNoteDialog(onDismiss = { creating = null }) { name, notebook ->
             val path = if (dir.isEmpty()) name else "$dir/$name"
@@ -248,7 +292,11 @@ fun NotesBrowser(
         FolderBrowserDialog(
             title = "Move \"${displayName(e.name)}\" to",
             start = e.path.substringBeforeLast('/', ""),
-            list = { d -> fs.list(d).filter { it.isDirectory && !it.name.startsWith('.') }.map { it.path } },
+            list = { d ->
+                val server = runCatching { SyncManager.listRemote(context, d) }.getOrNull().orEmpty()
+                (fs.list(d).filter { it.isDirectory }.map { it.path } + server.filter { it.isDirectory }.map { it.path })
+                    .filter { !SyncEngine.isIgnored(it) }.distinct()
+            },
             onDismiss = { moving = null },
             onSelect = { chosen ->
                 val target = if (chosen.isEmpty()) e.name else "$chosen/${e.name}"
@@ -294,20 +342,30 @@ private fun EntryRow(
     conflict: Boolean,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    /** False for files the app can't open: shown grayed out. */
+    enabled: Boolean = true,
+    /** Only on the server; downloaded when opened. */
+    cloud: Boolean = false,
 ) {
     Row(
-        Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick).padding(horizontal = 20.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .alpha(if (enabled) 1f else 0.4f).padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
+        Icon(icon, null, tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
             subtitle?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1) }
         }
         if (conflict) ConflictBadge()
+        if (cloud) Icon(Icons.Outlined.CloudDownload, "Not on this tablet yet", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
+
+/** Strictly inside a folder kept completely on this device. */
+private fun inOfflineFolder(context: android.content.Context, path: String) =
+    SyncPrefs(context).offlineFolders.any { it.isEmpty() || path.startsWith("$it/") }
 
 @Composable
 private fun SectionLabel(text: String) {
@@ -339,9 +397,6 @@ private fun NewNameDialog(title: String, extension: String, onDismiss: () -> Uni
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
-
-/** Files the notes browser shows and opens: Markdown notes and PDFs (notebooks or documents). */
-fun isNoteFile(name: String) = name.endsWith(".md", ignoreCase = true) || name.endsWith(".pdf", ignoreCase = true)
 
 fun isPdf(name: String) = name.endsWith(".pdf", ignoreCase = true)
 
