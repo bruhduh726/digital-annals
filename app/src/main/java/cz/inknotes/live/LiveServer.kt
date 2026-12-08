@@ -60,7 +60,7 @@ object LiveServer {
     private val renderLock = Any()
     /** Renderer for the current document id; reopened when pages change (new id). */
     private var renderer: Pair<Int, PdfRenderer>? = null
-    private val imageLock = Any()
+    private val imageLock = Object()
     private var sharedImages: List<PlacedImage> = emptyList()
     private var imagesVersion = 0L
 
@@ -120,10 +120,11 @@ object LiveServer {
             if (list.size == sharedImages.size && list.indices.all { list[it] === sharedImages[it] }) return
             sharedImages = list
             imagesVersion++
+            imageLock.notifyAll()
         }
     }
 
-    private fun resetImages() = synchronized(imageLock) { sharedImages = emptyList(); imagesVersion++ }
+    private fun resetImages() = synchronized(imageLock) { sharedImages = emptyList(); imagesVersion++; imageLock.notifyAll() }
 
     /** Stable across move/resize/rotate: those create a new PlacedImage but keep the same bytes. */
     private fun imageId(img: PlacedImage) = System.identityHashCode(img.jpeg)
@@ -194,8 +195,21 @@ object LiveServer {
     private fun route(path: String, q: Map<String, String>, out: OutputStream) {
         when (path) {
             "/", "/index.html" -> respond(out, 200, "text/html; charset=utf-8", appContext.assets.open("live/index.html").use { it.readBytes() })
-            "/api/doc" -> respondJson(out, json.encodeToString(DocResponse.serializer(), DocResponse(share.currentDoc)))
-            "/api/viewport" -> respondJson(out, share.viewport()?.let { json.encodeToString(LiveShare.Viewport.serializer(), it) } ?: "null")
+            // With `wait`, `since` (the viewer's long polls) these answer only once something
+            // changed, so an idle viewer costs the tablet one request per POLL_MS, not several a second.
+            "/api/doc" -> {
+                val doc = if (q["wait"] != null) share.awaitDoc(POLL_MS) else share.currentDoc
+                respondJson(out, json.encodeToString(DocResponse.serializer(), DocResponse(doc)))
+            }
+            "/api/viewport" -> {
+                val since = q["since"]?.toLongOrNull()
+                if (since == null) {
+                    respondJson(out, share.viewport()?.let { json.encodeToString(LiveShare.Viewport.serializer(), it) } ?: "null")
+                } else {
+                    val (seq, v) = share.viewport(since, POLL_MS)
+                    respondJson(out, "{\"seq\":$seq,\"viewport\":${v?.let { json.encodeToString(LiveShare.Viewport.serializer(), it) } ?: "null"}}")
+                }
+            }
             "/api/changes" -> {
                 val doc = q["doc"]?.toIntOrNull() ?: return respond(out, 400, "text/plain", "doc?".toByteArray())
                 val since = q["since"]?.toLongOrNull() ?: 0L
@@ -218,7 +232,17 @@ object LiveServer {
             "/api/images" -> {
                 val doc = q["doc"]?.toIntOrNull()
                 if (doc == null || share.currentDoc?.id != doc) return respond(out, 404, "text/plain", "document closed".toByteArray())
-                val (version, list) = synchronized(imageLock) { imagesVersion to sharedImages }
+                val since = q["since"]?.toLongOrNull() ?: Long.MIN_VALUE
+                val (version, list) = synchronized(imageLock) {
+                    val deadline = System.currentTimeMillis() + POLL_MS
+                    while (imagesVersion <= since && share.currentDoc?.id == doc) {
+                        val left = deadline - System.currentTimeMillis()
+                        if (left <= 0) break
+                        imageLock.wait(left)
+                    }
+                    imagesVersion to sharedImages
+                }
+                if (share.currentDoc?.id != doc) return respond(out, 404, "text/plain", "document closed".toByteArray())
                 val items = list.map { ImageInfo(imageId(it), it.x, it.y, it.width, it.height, it.rotation) }
                 respondJson(out, json.encodeToString(ImagesResponse.serializer(), ImagesResponse(version, items)))
             }

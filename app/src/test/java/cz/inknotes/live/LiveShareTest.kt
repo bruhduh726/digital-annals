@@ -93,4 +93,25 @@ class LiveShareTest {
         share.setViewport(1f, 2f, 3f, 4f)
         assertEquals(LiveShare.Viewport(doc.id, 1f, 2f, 3f, 4f), share.viewport())
     }
+
+    @Test
+    fun viewportLongPollAnswersOnlyOnChange() {
+        val share = share()
+        share.open("S", "sketch", 1000f, emptyList())
+        share.setViewport(1f, 2f, 3f, 4f)
+        val (seq, v) = share.viewport(-1, 5_000)
+        assertEquals(1f, v!!.x)
+        // Unchanged: waits for the whole timeout.
+        var started = System.currentTimeMillis()
+        share.setViewport(1f, 2f, 3f, 4f)
+        assertEquals(seq, share.viewport(seq, 300).first)
+        assertTrue(System.currentTimeMillis() - started >= 290)
+        // Changed from another thread: answers at once.
+        started = System.currentTimeMillis()
+        Thread { Thread.sleep(100); share.setViewport(5f, 2f, 3f, 4f) }.start()
+        val (seq2, v2) = share.viewport(seq, 5_000)
+        assertTrue(seq2 > seq)
+        assertEquals(5f, v2!!.x)
+        assertTrue(System.currentTimeMillis() - started < 2_000)
+    }
 }

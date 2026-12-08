@@ -60,6 +60,8 @@ class LiveShare<T : Any>(
     private val shapes = HashMap<Int, StrokeShape>()
     private val log = ArrayDeque<Event>()
     private var viewport: Viewport? = null
+    /** Bumped whenever [viewport] changes (also on open and close), for [viewport]'s long poll. */
+    private var viewportSeq = 0L
 
     val currentDoc: Doc? get() = synchronized(lock) { doc }
 
@@ -67,6 +69,7 @@ class LiveShare<T : Any>(
     fun open(title: String, kind: String, pageWidth: Float, pages: List<Page>): Doc = synchronized(lock) {
         ids.clear(); byId.clear(); shapes.clear(); log.clear()
         viewport = null
+        viewportSeq++
         version++
         Doc(++docCounter, title, kind, pageWidth, pages).also {
             doc = it
@@ -79,6 +82,7 @@ class LiveShare<T : Any>(
         doc = null
         ids.clear(); byId.clear(); shapes.clear(); log.clear()
         version++
+        viewportSeq++
         lock.notifyAll()
     }
 
@@ -106,10 +110,39 @@ class LiveShare<T : Any>(
 
     fun setViewport(x: Float, y: Float, width: Float, height: Float) = synchronized(lock) {
         val d = doc ?: return
-        viewport = Viewport(d.id, x, y, width, height)
+        val v = Viewport(d.id, x, y, width, height)
+        if (v == viewport) return
+        viewport = v
+        viewportSeq++
+        lock.notifyAll()
     }
 
     fun viewport(): Viewport? = synchronized(lock) { viewport }
+
+    /**
+     * The viewport once it differs from the one the viewer saw as [since], waiting up to
+     * [waitMs]: (its sequence number, the viewport or null without a document).
+     */
+    fun viewport(since: Long, waitMs: Long): Pair<Long, Viewport?> = synchronized(lock) {
+        val deadline = System.currentTimeMillis() + waitMs
+        while (viewportSeq <= since) {
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) break
+            lock.wait(left)
+        }
+        viewportSeq to viewport
+    }
+
+    /** The open document, waiting up to [waitMs] for one to be opened. */
+    fun awaitDoc(waitMs: Long): Doc? = synchronized(lock) {
+        val deadline = System.currentTimeMillis() + waitMs
+        while (doc == null) {
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) break
+            lock.wait(left)
+        }
+        doc
+    }
 
     /**
      * Changes after [since] for document [docId], waiting up to [waitMs] for something new.

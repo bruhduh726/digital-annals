@@ -204,7 +204,8 @@ async function imagesLoop() {
     try {
       if (doc && doc.kind === "notebook") {
         const id = doc.id;
-        const r = await getJson(`/api/images?doc=${id}`);
+        await whileHidden();
+        const r = await getJson(`/api/images?doc=${id}&since=${placedVersion}`);
         if (!r.gone && doc && doc.id === id && r.version !== placedVersion) {
           placedVersion = r.version; placed = r.images;
           const live = new Set(placed.map(p => p.id));
@@ -212,8 +213,8 @@ async function imagesLoop() {
           dirty = true;
         }
       }
-    } catch (e) { /* the changes loop reports connection problems */ }
-    await sleep(500);
+      else await sleep(500);
+    } catch (e) { await sleep(2000); /* the changes loop reports connection problems */ }
   }
 }
 
@@ -242,8 +243,8 @@ async function getJson(url) {
   return r.json();
 }
 
-async function loadDoc() {
-  const { doc: d } = await getJson("/api/doc");
+async function loadDoc(wait) {
+  const { doc: d } = await getJson(wait ? "/api/doc?wait=1" : "/api/doc");
   const changed = !doc || !d || d.id !== doc.id;
   const sameFile = doc && d && d.title === doc.title;
   doc = d; version = 0;
@@ -258,8 +259,13 @@ async function loadDoc() {
 
 async function changesLoop() {
   for (;;) {
+    await whileHidden();
     try {
-      if (!doc) { await loadDoc(); if (!doc) { setStatus("Waiting for a document", "live"); await sleep(1500); continue; } }
+      if (!doc) {
+        await loadDoc();
+        // Then wait (one long request) until the tablet opens something.
+        while (!doc) { setStatus("Waiting for a document", "live"); await whileHidden(); await loadDoc(true); }
+      }
       setStatus("Live", "live");
       const ch = await getJson(`/api/changes?doc=${doc.id}&since=${version}`);
       if (ch.gone) { await loadDoc(); continue; }
@@ -277,20 +283,27 @@ async function changesLoop() {
 }
 
 async function viewportLoop() {
+  let seq = -1;
   for (;;) {
+    await whileHidden();
     try {
-      const v = await getJson("/api/viewport");
+      // Answered only when the tablet's view changed (or after a long timeout).
+      const r = await getJson(`/api/viewport?since=${seq}`);
+      seq = r.seq;
+      const v = r.viewport;
       if (v && doc && v.docId === doc.id) {
         const moved = !tablet || v.x !== tablet.x || v.y !== tablet.y || v.width !== tablet.width;
         tablet = v;
         if (moved && !frameDrag && !sending) localUntil = 0;   // the tablet has followed; show its real view
         if (moved) { if (follow) showTabletRect(); dirty = true; }
       }
-    } catch (e) { /* the changes loop reports connection problems */ }
-    await sleep(follow || frameDrag || performance.now() < localUntil ? 200 : 700);
+    } catch (e) { seq = -1; await sleep(2000); /* the changes loop reports connection problems */ }
+    await sleep(100); // at most ~10 updates a second while the tablet pans
   }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Ask the tablet nothing while this tab is hidden or minimised (saves the tablet's battery).
+async function whileHidden() { while (document.hidden) await sleep(1000); }
 
 // ------------------------------------------------------------------ moving the tablet's view
 // Dragging the blue frame moves the tablet's view; dragging a corner resizes it (zooms the tablet).
