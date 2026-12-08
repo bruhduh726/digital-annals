@@ -42,6 +42,18 @@ class EditHistoryTest {
     }
 
     @Test
+    fun changeIsOneUndoableStep() {
+        val h = EditHistory<Item>()
+        h.add(listOf(a, b, c))
+        h.change(listOf(b, a), listOf(d))
+        assertEquals(listOf(c, d), h.items)
+        h.undo()
+        assertEquals(listOf(a, b, c), h.items)
+        h.redo()
+        assertEquals(listOf(c, d), h.items)
+    }
+
+    @Test
     fun newEditClearsRedo() {
         val h = EditHistory<Item>()
         h.add(listOf(a))

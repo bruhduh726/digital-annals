@@ -25,6 +25,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.ShowChart
+import androidx.compose.material.icons.outlined.Circle
+import androidx.compose.material.icons.outlined.Crop32
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridOn
@@ -35,6 +38,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -67,6 +72,7 @@ import cz.inknotes.canvas.BackgroundStyle
 import cz.inknotes.canvas.InkCanvasView
 import cz.inknotes.canvas.InkCanvasView.Tool
 import cz.inknotes.canvas.PageBackground
+import cz.inknotes.canvas.Shapes
 
 /**
  * Pen, colour and tool state shared by every drawing screen (sketches, notebooks), persisted in
@@ -79,6 +85,7 @@ class CanvasToolsState(context: Context) {
     var colorIndex by mutableIntStateOf(prefs.colorIndex.coerceIn(0, colors.lastIndex))
     var sizeIndex by mutableIntStateOf(prefs.sizeIndex.coerceIn(0, sizes.lastIndex))
     var tool by mutableStateOf(Tool.PEN)
+    var shapeTool by mutableStateOf(Shapes.Tool.RECT)
     var prediction by mutableStateOf(prefs.usePrediction)
     var holdToStraighten by mutableStateOf(prefs.holdToStraighten)
     var locked by mutableStateOf(prefs.locked)
@@ -114,6 +121,7 @@ class CanvasToolsState(context: Context) {
     /** Pushes the current tool settings into the canvas (call from AndroidView's update). */
     fun apply(v: InkCanvasView) {
         v.tool = tool
+        v.shapeTool = shapeTool
         v.penColor = colors[colorIndex]
         v.penSize = sizes[sizeIndex] * v.penUnitScale
         v.usePrediction = prediction
@@ -176,6 +184,7 @@ fun CanvasToolbar(
                     onLongClick = { state.editingEraserSize = true },
                 )
                 ToolButton(Icons.Default.HorizontalRule, "Straight line", selected = state.tool == Tool.LINE, onClick = { state.tool = Tool.LINE })
+                ShapeButton(state)
                 ToolButton(Icons.Default.HighlightAlt, "Lasso select", selected = state.tool == Tool.SELECT, onClick = { state.tool = Tool.SELECT })
                 ToolButton(Icons.AutoMirrored.Filled.Undo, "Undo", enabled = state.canUndo, onClick = { canvas?.undo() })
                 ToolButton(Icons.AutoMirrored.Filled.Redo, "Redo", enabled = state.canRedo, onClick = { canvas?.redo() })
@@ -425,6 +434,37 @@ private fun SaveButton(state: SaveState, onClick: () -> Unit) {
             }
         }
     }
+}
+
+/** The shape tool; tapping it again (or a long press) picks the shape. */
+@Composable
+private fun ShapeButton(state: CanvasToolsState) {
+    var menu by remember { mutableStateOf(false) }
+    val selected = state.tool == Tool.SHAPE
+    Box {
+        SelectableBox(
+            selected = selected,
+            onClick = { if (selected) menu = true else state.tool = Tool.SHAPE },
+            onLongClick = { menu = true },
+        ) {
+            Icon(shapeIcon(state.shapeTool), contentDescription = "Shapes", modifier = Modifier.size(22.dp))
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            for ((shape, label) in listOf(Shapes.Tool.RECT to "Rectangle", Shapes.Tool.CIRCLE to "Circle", Shapes.Tool.AXES to "Plot axes with grid")) {
+                DropdownMenuItem(
+                    text = { Text(label) },
+                    leadingIcon = { Icon(shapeIcon(shape), contentDescription = null) },
+                    onClick = { state.shapeTool = shape; state.tool = Tool.SHAPE; menu = false },
+                )
+            }
+        }
+    }
+}
+
+private fun shapeIcon(shape: Shapes.Tool): ImageVector = when (shape) {
+    Shapes.Tool.RECT -> Icons.Outlined.Crop32
+    Shapes.Tool.CIRCLE -> Icons.Outlined.Circle
+    Shapes.Tool.AXES -> Icons.AutoMirrored.Filled.ShowChart
 }
 
 @Composable

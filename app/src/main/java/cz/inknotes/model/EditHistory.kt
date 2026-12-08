@@ -47,6 +47,14 @@ class EditHistory<T : Any>(private val maxUndo: Int = 500) {
         record(Edit(removed, added))
     }
 
+    /** Removes [removed] and appends [added] on top, in one undoable step (e.g. a reshaped plot). */
+    fun change(removed: Collection<T>, added: Collection<T>) {
+        val gone = indexed(removed)
+        if (gone.isEmpty() && added.isEmpty()) return
+        val start = _items.size - gone.size
+        record(Edit(gone, added.mapIndexed { i, item -> IndexedValue(start + i, item) }))
+    }
+
     fun clear() = remove(_items.toList())
 
     fun undo(): Boolean {

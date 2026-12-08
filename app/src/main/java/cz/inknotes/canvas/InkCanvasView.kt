@@ -30,11 +30,13 @@ import androidx.ink.geometry.ImmutableVec
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
 import androidx.ink.strokes.StrokeInput
+import cz.inknotes.model.AxesLayout
 import cz.inknotes.model.EditHistory
 import cz.inknotes.model.Lasso
 import cz.inknotes.model.LineAngle
 import java.util.Collections
 import java.util.IdentityHashMap
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -69,9 +71,9 @@ class InkCanvasView(
     val unitsPerMm: Float = SKETCH_PAGE_WIDTH / SKETCH_PAGE_WIDTH_MM,
 ) : FrameLayout(context) {
 
-    enum class Tool { PEN, LINE, ERASER, SELECT }
+    enum class Tool { PEN, LINE, SHAPE, ERASER, SELECT }
 
-    private enum class Mode { NONE, INK, LINE, ERASE, LASSO, MOVE, RESIZE, ROTATE, IMAGE_DRAG }
+    private enum class Mode { NONE, INK, LINE, SHAPE, ERASE, LASSO, MOVE, RESIZE, ROTATE, RESHAPE, IMAGE_DRAG }
 
     /** Whether an active RESIZE/ROTATE gesture is reshaping the stroke [selection] or [selectedImage]. */
     private enum class HandleTarget { NONE, STROKES, IMAGE }
@@ -86,6 +88,12 @@ class InkCanvasView(
             overlay.invalidate()
         }
     var penColor: Int = Color.BLACK
+
+    /** What [Tool.SHAPE] draws. */
+    var shapeTool = Shapes.Tool.RECT
+
+    /** Grid spacing of new plots, in millimetres. */
+    var plotStepMm = 5f
 
     /** Pen width in document units. */
     var penSize: Float = 2.5f
@@ -177,6 +185,13 @@ class InkCanvasView(
     private var lineStartY = 0f
     private var linePreview: Stroke? = null
     private var lineAngle = LineAngle.Result(0f, 0f, 0f, false)
+
+    // Shapes: the stroke(s) being drawn or reshaped, and the reshape grabbed by a handle.
+    private var shapePreview: List<Stroke>? = null
+    private var reshapeEdit: Shapes.Edit? = null
+    private var reshapeHandle = -1
+    private var shapeEditKey = 0L
+    private var shapeEditCache: Shapes.Edit? = null
 
     // ERASE
     private val erasedInGesture = identitySet()
@@ -631,9 +646,13 @@ class InkCanvasView(
         recordPressure(event.getPressure(index))
 
         val selectedImg = selectedImage
+        val shape = shapeEdit()
+        reshapeEdit = shape
+        reshapeHandle = shape?.let { shapeHandleAt(startViewX, startViewY, it) } ?: -1
         val handle: Handle
         val target: HandleTarget
         when {
+            shape != null -> { handle = Handle.NONE; target = HandleTarget.STROKES }
             selection.isNotEmpty() -> { handle = handleAt(startViewX, startViewY); target = HandleTarget.STROKES }
             selectedImg != null -> { handle = imageHandleAt(startViewX, startViewY, selectedImg); target = HandleTarget.IMAGE }
             else -> { handle = Handle.NONE; target = HandleTarget.NONE }
@@ -643,12 +662,14 @@ class InkCanvasView(
         } else null
         val newMode = buttonMode(event, index) ?: when {
             tool == Tool.ERASER -> Mode.ERASE
+            reshapeHandle >= 0 -> Mode.RESHAPE
             handle == Handle.ROTATE -> Mode.ROTATE
             handle != Handle.NONE -> Mode.RESIZE
             selection.isNotEmpty() && selectionHit(startViewX, startViewY) -> Mode.MOVE
             hitImage != null -> Mode.IMAGE_DRAG
             tool == Tool.SELECT -> Mode.LASSO
             tool == Tool.LINE -> Mode.LINE
+            tool == Tool.SHAPE -> Mode.SHAPE
             else -> Mode.INK
         }
         grabbedHandle = handle
@@ -658,7 +679,7 @@ class InkCanvasView(
     }
 
     private fun startMode(newMode: Mode, event: MotionEvent?) {
-        if (newMode != Mode.MOVE && newMode != Mode.RESIZE && newMode != Mode.ROTATE) clearSelection()
+        if (newMode != Mode.MOVE && newMode != Mode.RESIZE && newMode != Mode.ROTATE && newMode != Mode.RESHAPE) clearSelection()
         if (newMode != Mode.IMAGE_DRAG && newMode != Mode.RESIZE && newMode != Mode.ROTATE) clearImageSelection()
         mode = newMode
         when (newMode) {
@@ -714,6 +735,16 @@ class InkCanvasView(
                 lineStartX = viewport.toDocX(startViewX); lineStartY = viewport.toDocY(startViewY)
                 updateLine(lastPenX, lastPenY)
             }
+            Mode.SHAPE -> {
+                activeBrush = newBrush()
+                lineStartX = viewport.toDocX(startViewX); lineStartY = viewport.toDocY(startViewY)
+                shapePreview = null
+            }
+            Mode.RESHAPE -> {
+                shapePreview = null
+                bands.markDirty(selection)
+                committed.invalidate()
+            }
             Mode.INK -> {
                 val brush = newBrush()
                 activeBrush = brush
@@ -746,7 +777,7 @@ class InkCanvasView(
         val y = event.getY(index)
 
         // A side button reported late switches a fresh ink/line gesture to erase or lasso.
-        if ((mode == Mode.INK || mode == Mode.LINE) && event.eventTime - gestureStartTime < LATE_BUTTON_MS) {
+        if ((mode == Mode.INK || mode == Mode.LINE || mode == Mode.SHAPE) && event.eventTime - gestureStartTime < LATE_BUTTON_MS) {
             buttonMode(event, index)?.let { late ->
                 Log.i(TAG, "late button: switching $mode -> $late after ${event.eventTime - gestureStartTime} ms")
                 abandonDrawing()
@@ -799,6 +830,16 @@ class InkCanvasView(
                 trackPen(event, index, x, y)
                 updateLine(x, y)
             }
+            Mode.SHAPE -> {
+                trackPen(event, index, x, y)
+                updateShape(x, y)
+            }
+            Mode.RESHAPE -> {
+                val edit = reshapeEdit ?: return
+                shapePreview = edit.reshape(reshapeHandle, viewport.toDocX(x), viewport.toDocY(y))
+                if (edit is Shapes.LineEdit) lineAngle = edit.angle
+                overlay.invalidate()
+            }
             Mode.INK -> {
                 trackPen(event, index, x, y)
                 val id = activeStrokeId ?: return
@@ -836,6 +877,8 @@ class InkCanvasView(
             Mode.RESIZE -> finishResize()
             Mode.ROTATE -> finishRotate()
             Mode.LINE -> linePreview?.let { history.add(listOf(it)) }
+            Mode.SHAPE -> shapePreview?.let { history.add(it) }
+            Mode.RESHAPE -> finishReshape()
             Mode.INK -> activeStrokeId?.let { inProgress.finishStroke(event, activePointerId, it) }
             Mode.NONE -> Unit
         }
@@ -847,7 +890,7 @@ class InkCanvasView(
         if (activePointerId == INVALID) return
         when (mode) {
             Mode.ERASE -> { bands.markDirty(erasedInGesture); erasedInGesture.clear(); committed.invalidate() }
-            Mode.INK, Mode.LINE -> abandonDrawing()
+            Mode.INK, Mode.LINE, Mode.SHAPE -> abandonDrawing()
             else -> Unit
         }
         resetGesture()
@@ -859,6 +902,7 @@ class InkCanvasView(
         activeStrokeId?.let { inProgress.cancelStroke(it) }
         activeStrokeId = null
         linePreview = null
+        shapePreview = null
     }
 
     private fun resetGesture() {
@@ -869,6 +913,9 @@ class InkCanvasView(
         activeStrokeId = null
         activeBrush = null
         linePreview = null
+        shapePreview = null
+        reshapeEdit = null
+        reshapeHandle = -1
         lasso.clear()
         dragging = false
         dragDx = 0f; dragDy = 0f
@@ -914,6 +961,99 @@ class InkCanvasView(
         lineAngle = LineAngle.measure(lineStartX, lineStartY, viewport.toDocX(viewX), viewport.toDocY(viewY))
         linePreview = StraightLine.build(brush, lineStartX, lineStartY, lineAngle.endX, lineAngle.endY, pressure)
         overlay.invalidate()
+    }
+
+    // ---------------------------------------------------------------- shapes
+
+    private fun updateShape(viewX: Float, viewY: Float) {
+        val brush = activeBrush ?: return
+        val pressure = if (pressureCount > 0) pressureSum / pressureCount else 0.5f
+        val x0 = lineStartX; val y0 = lineStartY
+        val x1 = viewport.toDocX(viewX); val y1 = viewport.toDocY(viewY)
+        val dx = x1 - x0; val dy = y1 - y0
+        val min = brush.size * 2
+        shapePreview = if (abs(dx) < min && abs(dy) < min) null else when (shapeTool) {
+            Shapes.Tool.RECT -> listOf(Shapes.rect(brush, minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1), pressure))
+            Shapes.Tool.CIRCLE -> {
+                // Dragged across its bounding square, from one corner.
+                val d = maxOf(abs(dx), abs(dy))
+                val sx = if (dx < 0) -1 else 1
+                val sy = if (dy < 0) -1 else 1
+                listOf(Shapes.circle(brush, x0 + sx * d / 2, y0 + sy * d / 2, d / 2, pressure))
+            }
+            Shapes.Tool.AXES -> {
+                val step = plotStepMm * unitsPerMm
+                val grid = Brush.createWithColorIntArgb(brushFamily, Shapes.GRID_COLOR, GRID_WIDTH_MM * unitsPerMm, BRUSH_EPSILON_PX / viewport.scale)
+                val arrow = maxOf(ARROW_MM * unitsPerMm, brush.size * 4)
+                Shapes.axes(brush, grid, AxesLayout.create(x0, y0, x1, y1, step), arrow, pressure)
+            }
+        }
+        overlay.invalidate()
+    }
+
+    /** The reshapable shape (or straight line) the selection is, cached while the selection stays the same. */
+    private fun shapeEdit(): Shapes.Edit? {
+        if (selection.isEmpty()) return null
+        var key = selection.size.toLong()
+        for (s in selection) key += System.identityHashCode(s).toLong() * 2654435761L
+        if (key != shapeEditKey) {
+            shapeEditKey = key
+            shapeEditCache = Shapes.recognize(history.items.filter { it in selection })
+        }
+        return shapeEditCache
+    }
+
+    private fun shapeHandleAt(vx: Float, vy: Float, edit: Shapes.Edit): Int {
+        val h = edit.handles
+        var best = -1
+        var bestDist = HANDLE_HIT_PX
+        for (i in 0 until edit.handleCount) {
+            val d = hypot(vx - viewport.toViewX(h[2 * i]), vy - viewport.toViewY(h[2 * i + 1]))
+            if (d <= bestDist) { best = i; bestDist = d }
+        }
+        return best
+    }
+
+    private fun finishReshape() {
+        val edit = reshapeEdit ?: return
+        val result = shapePreview ?: return
+        if (edit.source.size == 1 && result.size == 1) history.replace(mapOf(edit.source[0] to result[0]))
+        else history.change(edit.source, result)
+        selection.clear()
+        selection.addAll(result)
+        onSelectionChanged?.invoke(selection.size)
+    }
+
+    /** Selects the stroke under a tapped document point; a plot is selected whole. */
+    private fun tapSelect(x: Float, y: Float) {
+        val r = TAP_SELECT_PX / viewport.scale
+        val box = ImmutableBox.fromTwoPoints(ImmutableVec(x - r, y - r), ImmutableVec(x + r, y + r))
+        val hit = history.items.asReversed().firstOrNull { s ->
+            val b = boundsOf(s)
+            b != null && b.xMax >= x - r && b.xMin <= x + r && b.yMax >= y - r && b.yMin <= y + r &&
+                s.shape.computeCoverageIsGreaterThan(box, 0f)
+        } ?: return
+        selection.add(hit)
+        if (Shapes.kindOf(hit) in PLOT_KINDS) {
+            // Grow over the plot's other strokes, which all touch its frame.
+            val area = RectF()
+            boundsOf(hit)?.let { area.set(it.xMin, it.yMin, it.xMax, it.yMax) }
+            var grew = true
+            while (grew) {
+                grew = false
+                for (s in history.items) {
+                    if (s in selection) continue
+                    val b = boundsOf(s) ?: continue
+                    if (b.xMax < area.left || b.xMin > area.right || b.yMax < area.top || b.yMin > area.bottom) continue
+                    if (Shapes.kindOf(s) !in PLOT_KINDS) continue
+                    selection.add(s)
+                    area.union(b.xMin, b.yMin, b.xMax, b.yMax)
+                    grew = true
+                }
+            }
+        }
+        performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        onSelectionChanged?.invoke(selection.size)
     }
 
     // ---------------------------------------------------------------- eraser
@@ -966,7 +1106,10 @@ class InkCanvasView(
     }
 
     private fun finishLasso() {
-        if (lasso.size < 3) return
+        if (lasso.size < 3) {
+            tapSelect(viewport.toDocX(startViewX), viewport.toDocY(startViewY))
+            return
+        }
         var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
         var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
         for (i in 0 until lasso.size) {
@@ -1056,7 +1199,7 @@ class InkCanvasView(
 
     /** True while the selection is being moved, resized or rotated (hidden from the normal draw). */
     private val transformingSelection: Boolean
-        get() = (mode == Mode.MOVE && dragging) || (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.STROKES
+        get() = (mode == Mode.MOVE && dragging) || mode == Mode.RESHAPE || (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.STROKES
 
     /** True while the selected image is being dragged, resized or rotated (hidden from the normal draw). */
     private val transformingImage: Boolean
@@ -1203,7 +1346,8 @@ class InkCanvasView(
             val resizingOrRotatingImage = (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.IMAGE
             val movingStrokes = mode == Mode.MOVE && dragging
             val draggingImage = mode == Mode.IMAGE_DRAG && dragging
-            if (movingStrokes || resizingOrRotatingStrokes || resizingOrRotatingImage || draggingImage || linePreview != null) {
+            val shapes = shapePreview
+            if (movingStrokes || resizingOrRotatingStrokes || resizingOrRotatingImage || draggingImage || linePreview != null || shapes != null) {
                 canvas.save()
                 canvas.concat(docToView)
                 when {
@@ -1227,11 +1371,13 @@ class InkCanvasView(
                             if (stroke in selection) renderer.draw(canvas, stroke, scratchMatrix)
                         }
                     }
+                    shapes != null -> for (s in shapes) renderer.draw(canvas, s, docToView)
                     else -> linePreview?.let { renderer.draw(canvas, it, docToView) }
                 }
                 canvas.restore()
             }
-            if (linePreview != null) drawAngleLabel(canvas)
+            if (linePreview != null || (mode == Mode.RESHAPE && reshapeEdit is Shapes.LineEdit && shapes != null)) drawAngleLabel(canvas)
+            if (mode == Mode.RESHAPE && shapes != null) Shapes.recognize(shapes)?.let { drawShapeHandles(canvas, it) }
 
             if (mode == Mode.LASSO && lasso.size > 1) {
                 lassoPath.rewind()
@@ -1302,7 +1448,17 @@ class InkCanvasView(
 
         /** The selection's (possibly moved/scaled/rotated) outline, and its drag/resize/rotate handles. */
         private fun drawSelection(canvas: Canvas) {
+            if (mode == Mode.RESHAPE) return
             val r = selectionBounds(selectionRect) ?: return
+            shapeEdit()?.let { edit ->
+                if (mode == Mode.MOVE && dragging) return@let
+                val pad = SELECTION_PAD_PX
+                viewRect.set(viewport.toViewX(r.left) - pad, viewport.toViewY(r.top) - pad, viewport.toViewX(r.right) + pad, viewport.toViewY(r.bottom) + pad)
+                canvas.drawRect(viewRect, lassoFill)
+                canvas.drawRect(viewRect, lassoPaint)
+                drawShapeHandles(canvas, edit)
+                return
+            }
             val padDoc = SELECTION_PAD_PX / viewport.scale
             val handleOffsetDoc = ROTATE_HANDLE_OFFSET_PX / viewport.scale
             val midX = (r.left + r.right) / 2f
@@ -1332,6 +1488,23 @@ class InkCanvasView(
             }
             canvas.drawCircle(vx(4), vy(4), hs, handleFill)
             canvas.drawCircle(vx(4), vy(4), hs, handleStroke)
+        }
+
+        /** The reshape handles of a shape: squares at corners and line ends, a circle at a plot's origin. */
+        private fun drawShapeHandles(canvas: Canvas, edit: Shapes.Edit) {
+            val h = edit.handles
+            val hs = HANDLE_SIZE_PX
+            for (i in 0 until edit.handleCount) {
+                val x = viewport.toViewX(h[2 * i]); val y = viewport.toViewY(h[2 * i + 1])
+                if (edit is Shapes.AxesEdit && i == 4) {
+                    canvas.drawCircle(x, y, hs * 1.3f, handleFill)
+                    canvas.drawCircle(x, y, hs * 1.3f, handleStroke)
+                } else {
+                    viewRect.set(x - hs, y - hs, x + hs, y + hs)
+                    canvas.drawRect(viewRect, handleFill)
+                    canvas.drawRect(viewRect, handleStroke)
+                }
+            }
         }
 
         /** Angle bubble above-right of the line's end point, kept inside the view. */
@@ -1403,6 +1576,10 @@ class InkCanvasView(
         private const val MIN_SCALE_FACTOR = 0.1f
         private const val MAX_SCALE_FACTOR = 10f
         private const val COPY_OFFSET_PX = 24f
+        private const val TAP_SELECT_PX = 10f
+        private const val GRID_WIDTH_MM = 0.25f
+        private const val ARROW_MM = 2.5f
+        private val PLOT_KINDS = setOf(Shapes.Kind.AXIS_X, Shapes.Kind.AXIS_Y, Shapes.Kind.GRID)
         private const val LABEL_OFFSET_DP = 14f
         private const val SELECTION_COLOR = 0xFF1E88E5.toInt()
 
