@@ -199,8 +199,11 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
         save { result -> if (result.isFailure) closing = false else onClose() }
     }
 
-    /** Runs a page operation (it saves the strokes and images first), then reopens the file. */
-    fun pageOperation(scrollTo: Int, op: (List<androidx.ink.strokes.Stroke>, List<PlacedImage>) -> DocumentStore.SaveResult) {
+    /**
+     * Runs a page operation (it saves the strokes and images first), then shows the result: the
+     * new state it returns, or the reopened file. [scrollTo] null keeps the current view.
+     */
+    fun pageOperation(scrollTo: Int?, op: (List<androidx.ink.strokes.Stroke>, List<PlacedImage>) -> Pair<DocumentStore.SaveResult, NotebookSession.Opened?>) {
         val v = canvas ?: return
         if (busy || v.isDrawing) return
         busy = true
@@ -210,8 +213,8 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             val key = session.path
             val result = runCatching {
                 session.lock.withLock {
-                    val r = op(strokes, images)
-                    r to session.open()
+                    val (r, o) = op(strokes, images)
+                    r to (o ?: session.open())
                 }
             }
             val rescue = result.exceptionOrNull()?.let {
@@ -367,7 +370,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
                 else {
                     ToolButton(Icons.Default.NoteAdd, "Add a page after this one", onClick = {
                         val after = currentPage
-                        pageOperation(after + 1) { strokes, images -> session.insertPageAfter(after, strokes, images) }
+                        pageOperation(null) { strokes, images -> session.insertPageAfter(after, strokes, images) }
                     })
                     // Kept apart from "add page" so it isn't hit by accident.
                     Spacer(Modifier.width(14.dp))
@@ -439,7 +442,7 @@ fun NotebookScreen(fs: VaultFs, session: NotebookSession, onClose: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
-                    pageOperation((page - 1).coerceAtLeast(0)) { strokes, images -> session.deletePage(page, strokes, images) }
+                    pageOperation((page - 1).coerceAtLeast(0)) { strokes, images -> session.deletePage(page, strokes, images) to null }
                 }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },

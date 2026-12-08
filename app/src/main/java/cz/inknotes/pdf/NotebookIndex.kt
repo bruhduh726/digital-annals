@@ -54,6 +54,16 @@ class NotebookIndex<S : Any> {
         }
     }
 
+    /**
+     * A page was inserted at [page]: later pages move up one number, and strokes that were
+     * moved down with them ([moved], old to new) keep their annotation names.
+     */
+    fun insertPage(page: Int, moved: Map<S, S>) {
+        val shifted = onDisk.entries.associate { (p, list) -> (if (p >= page) p + 1 else p) to list }
+        onDisk.clear(); onDisk.putAll(shifted)
+        for ((old, new) in moved) names.remove(old)?.let { names[new] = it }
+    }
+
     /** After a successful save: [written] holds the names of each planned page's strokes. */
     fun commit(plans: List<PagePlan<S>>, written: List<List<String>>, live: List<S>) {
         plans.forEachIndexed { i, plan ->

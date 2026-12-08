@@ -146,4 +146,62 @@ class PdfAppendTest {
         assertEquals("-3.5", InkAnnotation.num(-3.5f))
         assertEquals("841.89", InkAnnotation.num(841.89f))
     }
+
+    private fun insert(bytes: ByteArray, st: PdfStructure, after: Int): Pair<ByteArray, PdfStructure> {
+        val out = ByteArrayOutputStream()
+        out.write(bytes)
+        val next = PdfAppend.insertPage(st, after, out)
+        val result = out.toByteArray()
+        assertEquals(result.size.toLong(), next.length)
+        return result to next
+    }
+
+    @Test
+    fun pagesInsertedDirectlyShareTheBackgroundAndTakeStrokes() {
+        val nb = NotebookFactory.create(NotebookFactory.Spec(pages = 2))
+        val st0 = PDDocument.load(nb).use { PdfStructure.scan(it, nb.size.toLong())!! }
+        assertTrue(st0.canInsertPages)
+        // In the middle and at the end, one after another without parsing.
+        val (v1, st1) = insert(nb, st0, 0)
+        strictlyValid(v1)
+        val (v2, st2) = insert(v1, st1, 2)
+        strictlyValid(v2)
+        assertTrue(st2.canAppendTo(1) && st2.canAppendTo(3))
+        val (v3, _, a3) = append(v2, st2, PdfAppend.PageUpdate(1, listOf(PdfInk.Item.New(pageStroke(0)))), PdfAppend.PageUpdate(3, listOf(PdfInk.Item.New(pageStroke(1)))))
+        strictlyValid(v3)
+        assertEquals(2, a3.names.size)
+        PDDocument.load(v3).use { doc ->
+            assertEquals(4, doc.numberOfPages)
+            val background = doc.getPage(0).contentStreams.next().cosObject
+            // Inserted pages reuse the first page's background stream (as NotebookPages.insertAfter).
+            for (i in listOf(1, 3)) {
+                assertTrue("page $i shares the background", doc.getPage(i).contentStreams.next().cosObject === background)
+                assertEquals(doc.getPage(0).mediaBox.height, doc.getPage(i).mediaBox.height, 0.001f)
+            }
+            assertEquals(listOf(stroke(0)), PdfInk.read(doc, 1))
+            assertEquals(listOf(stroke(1)), PdfInk.read(doc, 3))
+            assertTrue(PdfInk.read(doc, 0).isEmpty() && PdfInk.read(doc, 2).isEmpty())
+        }
+        // A PdfBox save afterwards still sees a consistent page tree.
+        val (v4, st4) = pdfBoxSave(v3) { NotebookPages.insertAfter(it, 3) }
+        strictlyValid(v4)
+        assertTrue(st4.canInsertPages)
+        PDDocument.load(v4).use { assertEquals(5, it.numberOfPages) }
+    }
+
+    @Test
+    fun otherPdfsGetBlankInsertedPages() {
+        val plain = PDDocument().use { doc ->
+            doc.addPage(com.tom_roush.pdfbox.pdmodel.PDPage(com.tom_roush.pdfbox.pdmodel.common.PDRectangle.LETTER))
+            ByteArrayOutputStream().also { doc.save(it) }.toByteArray()
+        }
+        val st = PDDocument.load(plain).use { PdfStructure.scan(it, plain.size.toLong())!! }
+        val (v1, _) = insert(plain, st, 0)
+        strictlyValid(v1)
+        PDDocument.load(v1).use { doc ->
+            assertEquals(2, doc.numberOfPages)
+            assertEquals(792f, doc.getPage(1).mediaBox.height, 0.001f)
+            assertTrue(!doc.getPage(1).hasContents())
+        }
+    }
 }

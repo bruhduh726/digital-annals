@@ -4,7 +4,8 @@ import android.view.MotionEvent
 import kotlin.math.hypot
 
 /**
- * Turns finger pointers into pan (1+ fingers), pinch zoom (2 fingers) and double-tap.
+ * Turns finger pointers into pan (1+ fingers), pinch zoom (2 fingers), double-tap and two-finger
+ * double-tap.
  * Pointers are added explicitly, so the caller decides which fingers count (palm rejection).
  */
 class FingerNavigator(private val touchSlop: Float, private val listener: Listener) {
@@ -15,8 +16,11 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
         fun onDoubleTap(x: Float, y: Float)
         /** A single finger tapped and lifted without panning (whether or not it becomes a double tap). */
         fun onTap(x: Float, y: Float) {}
-        /** Two fingers tapped together and lifted without panning (e.g. for a quick undo gesture). */
-        fun onTwoFingerTap(x: Float, y: Float) {}
+        /**
+         * Two fingers tapped together twice in quick succession without panning (the quick undo
+         * gesture; a single two-finger tap happens too easily by accident).
+         */
+        fun onTwoFingerDoubleTap(x: Float, y: Float) {}
     }
 
     private class Pt(var x: Float, var y: Float)
@@ -41,6 +45,9 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
     private var twoDownX = 0f
     private var twoDownY = 0f
     private var twoMoved = false
+    private var lastTwoTapTime = 0L
+    private var lastTwoTapX = 0f
+    private var lastTwoTapY = 0f
 
     val isActive: Boolean get() = pointers.isNotEmpty()
 
@@ -90,6 +97,7 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
             return
         }
         if (!moved && maxPointers == 1 && time - downTime < TAP_TIMEOUT_MS) {
+            lastTwoTapTime = 0L
             val isDouble = time - lastTapTime < DOUBLE_TAP_TIMEOUT_MS &&
                 hypot(downX - lastTapX, downY - lastTapY) < touchSlop * 4
             if (isDouble) {
@@ -100,7 +108,16 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
             }
             listener.onTap(downX, downY)
         } else if (maxPointers == 2 && !twoMoved && time - twoDownTime < TAP_TIMEOUT_MS) {
-            listener.onTwoFingerTap(twoDownX, twoDownY)
+            val isDouble = time - lastTwoTapTime < TWO_FINGER_DOUBLE_TAP_TIMEOUT_MS &&
+                hypot(twoDownX - lastTwoTapX, twoDownY - lastTwoTapY) < touchSlop * 6
+            if (isDouble) {
+                lastTwoTapTime = 0L
+                listener.onTwoFingerDoubleTap(twoDownX, twoDownY)
+            } else {
+                lastTwoTapTime = time; lastTwoTapX = twoDownX; lastTwoTapY = twoDownY
+            }
+        } else {
+            lastTwoTapTime = 0L
         }
     }
 
@@ -109,6 +126,7 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
         pointers.clear()
         moved = true
         lastTapTime = 0L
+        lastTwoTapTime = 0L
     }
 
     private fun resetReference() {
@@ -127,5 +145,6 @@ class FingerNavigator(private val touchSlop: Float, private val listener: Listen
     private companion object {
         const val TAP_TIMEOUT_MS = 250L
         const val DOUBLE_TAP_TIMEOUT_MS = 350L
+        const val TWO_FINGER_DOUBLE_TAP_TIMEOUT_MS = 450L
     }
 }

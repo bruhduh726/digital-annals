@@ -82,29 +82,67 @@ object PdfAppend {
                 names += pageNames
                 pages[u.page] = updated
             }
-            val size = maxOf(w.nextNumber, (w.offsets.lastKey() ?: 0L) + 1)
-            val xref = w.position
-            val sb = StringBuilder("xref\n")
-            // Subsections of consecutive object numbers.
-            val entries = w.offsets.entries.toList()
-            var i = 0
-            while (i < entries.size) {
-                var j = i
-                while (j + 1 < entries.size && entries[j + 1].key == entries[j].key + 1) j++
-                sb.append(entries[i].key).append(' ').append(j - i + 1).append('\n')
-                for (k in i..j) sb.append(String.format(java.util.Locale.US, "%010d %05d n\r\n", entries[k].value.first, entries[k].value.second))
-                i = j + 1
-            }
-            sb.append("trailer\n<< /Size ").append(size).append(" /Root ").append(structure.root)
-            structure.info?.let { sb.append(" /Info ").append(it) }
-            structure.firstId?.let { id -> sb.append(" /ID [<").append(hex(id)).append("> <").append(hex(newId())).append(">]") }
-            sb.append(" /Prev ").append(structure.startXref).append(" >>\nstartxref\n").append(xref).append("\n%%EOF\n")
-            w.raw(sb.toString())
+            val (xref, size) = finish(structure, w)
             out.flush()
             return Appended(names, pages, xref, size, w.position)
         } finally {
             deflater.end()
         }
+    }
+
+    /**
+     * Inserts an empty page after page [after] (same size; in InkNotes notebooks with the shared
+     * background, as [NotebookPages.insertAfter]) by writing the new page, its empty annotation
+     * list and the page tree node again. Requires [PdfStructure.canInsertPages]. Returns the
+     * structure after the update.
+     */
+    fun insertPage(structure: PdfStructure, after: Int, out: OutputStream): PdfStructure {
+        check(structure.canInsertPages) { "the page tree needs a full save" }
+        val tree = structure.tree!!
+        val ref = structure.pages[after]
+        val w = Writer(out, structure.length, structure.nextNumber)
+        w.raw("\n")
+        val pageNumber = w.newNumber()
+        val annotsNumber = w.newNumber()
+        val page = StringBuilder("<< /Type /Page /Parent ").append(tree.node).append(" /MediaBox ").append(ref.mediaBox)
+        tree.contents?.let { page.append(" /Contents ").append(it) }
+        tree.resources?.let { page.append(" /Resources ").append(it) }
+        page.append(" /Annots ").append(annotsNumber).append(" 0 R >>")
+        w.obj(pageNumber, page.toString())
+        w.obj(annotsNumber, "[]")
+        val newPage = PdfStructure.Ref(pageNumber, 0)
+        val kids = structure.pages.map { it.ref!! }.toMutableList().apply { add(after + 1, newPage) }
+        w.obj(tree.node.number, "<< ${tree.entries} /Kids ${kids.joinToString(" ", "[", "]")} /Count ${kids.size} >>", tree.node.generation)
+        val (xref, size) = finish(structure, w)
+        out.flush()
+        val box = ref.mediaBox!!.trim('[', ']').split(' ').map { it.toFloat() }
+        val pages = structure.pages.toMutableList().apply {
+            add(after + 1, PdfStructure.Page(box[0], box[3], PdfStructure.Ref(annotsNumber, 0), emptyList(), newPage, ref.mediaBox))
+        }
+        return PdfStructure(w.position, xref, size, structure.root, structure.info, structure.firstId, pages, tree)
+    }
+
+    /** Writes the cross-reference section and trailer for what [w] wrote; returns its offset and /Size. */
+    private fun finish(structure: PdfStructure, w: Writer): Pair<Long, Long> {
+        val size = maxOf(w.nextNumber, (w.offsets.lastKey() ?: 0L) + 1)
+        val xref = w.position
+        val sb = StringBuilder("xref\n")
+        // Subsections of consecutive object numbers.
+        val entries = w.offsets.entries.toList()
+        var i = 0
+        while (i < entries.size) {
+            var j = i
+            while (j + 1 < entries.size && entries[j + 1].key == entries[j].key + 1) j++
+            sb.append(entries[i].key).append(' ').append(j - i + 1).append('\n')
+            for (k in i..j) sb.append(String.format(java.util.Locale.US, "%010d %05d n\r\n", entries[k].value.first, entries[k].value.second))
+            i = j + 1
+        }
+        sb.append("trailer\n<< /Size ").append(size).append(" /Root ").append(structure.root)
+        structure.info?.let { sb.append(" /Info ").append(it) }
+        structure.firstId?.let { id -> sb.append(" /ID [<").append(hex(id)).append("> <").append(hex(newId())).append(">]") }
+        sb.append(" /Prev ").append(structure.startXref).append(" >>\nstartxref\n").append(xref).append("\n%%EOF\n")
+        w.raw(sb.toString())
+        return xref to size
     }
 
     private fun newId() = ByteArray(16).also { SecureRandom().nextBytes(it) }

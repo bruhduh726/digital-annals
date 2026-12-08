@@ -239,7 +239,7 @@ class InkCanvasView(
             onBackgroundTap?.invoke()
         }
 
-        override fun onTwoFingerTap(x: Float, y: Float) {
+        override fun onTwoFingerDoubleTap(x: Float, y: Float) {
             undo()
         }
     })
@@ -899,6 +899,8 @@ class InkCanvasView(
 
     private fun onPenHeldStill() {
         if (mode != Mode.INK || pathLengthPx < MIN_LINE_LENGTH_PX) return
+        // A line is drawn in a quick stroke; a pause at the end of a long hand-drawn shape is not a request to straighten it.
+        if (SystemClock.uptimeMillis() - gestureStartTime - HOLD_TO_STRAIGHTEN_MS > STRAIGHTEN_MAX_DRAW_MS) return
         activeStrokeId?.let { inProgress.cancelStroke(it) }
         activeStrokeId = null
         mode = Mode.LINE
@@ -1388,6 +1390,8 @@ class InkCanvasView(
         private const val MAX_TILE_ZOOM = 2.5f
         private const val TILE_SETTLE_MS = 200L
         private const val HOLD_TO_STRAIGHTEN_MS = 400L
+        /** Strokes drawn for longer than this before the pen holds still are never straightened. */
+        private const val STRAIGHTEN_MAX_DRAW_MS = 1500L
         private const val HOLD_TOLERANCE_PX = 12f
         private const val MIN_LINE_LENGTH_PX = 40f
         private const val LASSO_MIN_STEP_PX = 3f

@@ -24,6 +24,8 @@ class PdfStructure(
     val info: Ref?,
     val firstId: ByteArray?,
     val pages: List<Page>,
+    /** For appending a new page directly; null when the page tree is not a single flat node. */
+    val tree: PageTree? = null,
 ) {
     data class Ref(val number: Long, val generation: Int) {
         override fun toString() = "$number $generation R"
@@ -40,7 +42,19 @@ class PdfStructure(
         var annotsRef: Ref?,
         /** The page's annotations, or null if some are not indirect objects (cannot be listed by reference). */
         var annots: List<Annot>?,
+        /** The page object itself (null if unknown, e.g. a page tree with intermediate nodes). */
+        val ref: Ref? = null,
+        /** Its media box as PDF text, e.g. `[0 0 595.28 841.89]`, for inserting a page of the same size. */
+        val mediaBox: String? = null,
     )
+
+    /**
+     * The single /Pages node holding every page as a kid, written again (same object number) with
+     * a new /Kids list when a page is inserted. [entries] are its other entries as PDF text.
+     * [contents] and [resources] are the notebook background that new pages share (see
+     * [NotebookPages.insertAfter]); null for other PDFs, whose new pages are blank.
+     */
+    class PageTree(val node: Ref, val entries: String, val contents: Ref?, val resources: String?)
 
     /** The structure after [a] was appended. */
     fun after(a: PdfAppend.Appended) = PdfStructure(
@@ -50,8 +64,12 @@ class PdfStructure(
         root = root,
         info = info,
         firstId = firstId,
-        pages = pages.mapIndexed { i, p -> a.pages[i]?.let { Page(p.llx, p.ury, p.annotsRef, it) } ?: p },
+        pages = pages.mapIndexed { i, p -> a.pages[i]?.let { Page(p.llx, p.ury, p.annotsRef, it, p.ref, p.mediaBox) } ?: p },
+        tree = tree,
     )
+
+    /** True if a page can be inserted after any page by [PdfAppend.insertPage]. */
+    val canInsertPages: Boolean get() = tree != null && pages.all { it.ref != null && it.mediaBox != null && it.annots != null }
 
     /** True if [PdfAppend] can update [page] (its annotation list is an indirect object of references). */
     fun canAppendTo(page: Int): Boolean = pages.getOrNull(page)?.let { it.annotsRef != null && it.annots != null } == true
@@ -74,7 +92,12 @@ class PdfStructure(
             val ref = { item: COSBase? -> refOf(item, keys) }
             val trailer = cos.trailer
             val root = ref(trailer.getItem(COSName.ROOT)) ?: return null
-            val pages = (0 until doc.numberOfPages).map { i -> pageOf(doc.getPage(i).cosObject, doc.getPage(i).cropBox.let { it.lowerLeftX to it.upperRightY }, ref) }
+            val tree = treeOf(doc, ref)
+            val pages = (0 until doc.numberOfPages).map { i ->
+                val page = doc.getPage(i)
+                pageOf(page.cosObject, page.cropBox.let { it.lowerLeftX to it.upperRightY }, ref)
+                    .let { p -> Page(p.llx, p.ury, p.annotsRef, p.annots, tree?.second?.getOrNull(i), PdfText.rect(page.mediaBox)) }
+            }
             val highest = maxOf(cos.xrefTable.keys.maxOfOrNull { it.number } ?: 0L, keys.values.maxOfOrNull { it.number } ?: 0L)
             return PdfStructure(
                 length = length,
@@ -84,7 +107,40 @@ class PdfStructure(
                 info = ref(trailer.getItem(COSName.INFO)),
                 firstId = ((trailer.getDictionaryObject(COSName.ID) as? COSArray)?.getObject(0) as? COSString)?.bytes,
                 pages = pages,
+                tree = tree?.first,
             )
+        }
+
+        /** The page tree if it is one /Pages node listing every page by reference, and the page references. */
+        private fun treeOf(doc: PDDocument, ref: (COSBase?) -> Ref?): Pair<PageTree, List<Ref>>? {
+            val catalog = doc.documentCatalog.cosObject
+            val nodeItem = catalog.getItem(COSName.PAGES)
+            val node = ref(nodeItem) ?: return null
+            val dict = (if (nodeItem is COSObject) nodeItem.getObject() else nodeItem) as? COSDictionary ?: return null
+            val kids = dict.getDictionaryObject(COSName.KIDS) as? COSArray ?: return null
+            if (kids.size() != doc.numberOfPages) return null
+            val pageRefs = (0 until kids.size()).map { i ->
+                val kid = kids.get(i)
+                // Kids added since loading are the page dictionaries themselves (numbered by the save).
+                val page = if (kid is COSObject) kid.getObject() else kid
+                if (page !== doc.getPage(i).cosObject) return null
+                ref(kid) ?: return null
+            }
+            val entries = StringBuilder()
+            for ((key, value) in dict.entrySet()) {
+                if (key == COSName.KIDS || key == COSName.COUNT) continue
+                entries.append(PdfText.of(key) ?: return null).append(' ').append(PdfText.of(value, ref) ?: return null).append(' ')
+            }
+            var contents: Ref? = null
+            var resources: String? = null
+            if (NotebookFactory.isNotebook(doc)) {
+                val first = doc.getPage(0).cosObject
+                val c = first.getItem(COSName.CONTENTS)
+                val bg = if (c is COSArray) (if (c.size() > 0) c.get(0) else null) else c
+                if (bg != null) contents = (if (bg is COSObject) ref(bg) else null) ?: return null
+                first.getItem(COSName.RESOURCES)?.let { resources = PdfText.of(it, ref) ?: return null }
+            }
+            return PageTree(node, entries.toString().trim(), contents, resources) to pageRefs
         }
 
         private fun pageOf(page: COSDictionary, box: Pair<Float, Float>, ref: (COSBase?) -> Ref?): Page {

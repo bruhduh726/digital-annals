@@ -6,6 +6,7 @@ import androidx.ink.strokes.Stroke
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import cz.inknotes.canvas.InkConvert
 import cz.inknotes.canvas.PlacedImage
+import cz.inknotes.canvas.StrokeOps
 import cz.inknotes.model.InkBrush
 import cz.inknotes.pdf.NotebookIndex
 import cz.inknotes.pdf.NotebookPages
@@ -24,6 +25,7 @@ import cz.inknotes.vault.Recovery
 import cz.inknotes.vault.VaultFs
 import kotlinx.coroutines.sync.Mutex
 import java.io.OutputStream
+import java.util.IdentityHashMap
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -55,6 +57,7 @@ class NotebookSession(private val fs: VaultFs, path: String) {
     private var structure: PdfStructure? = null
     /** The images last known to match the file, by page (identity; images are immutable). */
     private var savedImages: Map<Int, List<PlacedImage>> = emptyMap()
+    private var rotatedPages = 0
 
     class Opened(val layout: PageLayout, val strokes: List<Stroke>, val images: List<PlacedImage>, val rotatedPages: Int)
 
@@ -73,6 +76,7 @@ class NotebookSession(private val fs: VaultFs, path: String) {
             val pages = decodeParallel(l, stored)
             val rotated = (0 until doc.numberOfPages).count { doc.getPage(it).rotation % 360 != 0 }
             layout = l
+            rotatedPages = rotated
             index.reset(pages)
             savedImages = imagesByPage
             structure = PdfStructure.scan(doc, length)
@@ -176,10 +180,72 @@ class NotebookSession(private val fs: VaultFs, path: String) {
         return x.size == y.size && x.indices.all { x[it] === y[it] }
     }
 
-    /** Saves [strokes] and [images], then inserts a page after [index]. Reopen afterwards. */
-    fun insertPageAfter(index: Int, strokes: List<Stroke>, images: List<PlacedImage>): DocumentStore.SaveResult {
+    /**
+     * Saves [strokes] and [images], then inserts a page after [index]. Normally the page is
+     * appended to the file directly ([PdfAppend.insertPage]) and the content below it is moved
+     * down in memory, so nothing is parsed or reopened; the returned [Opened] is then the new
+     * state. Null means the slow path was taken: reopen afterwards.
+     */
+    fun insertPageAfter(index: Int, strokes: List<Stroke>, images: List<PlacedImage>): Pair<DocumentStore.SaveResult, Opened?> {
         save(strokes, images)
-        return pageOperation { NotebookPages.insertAfter(it, index) }
+        val st = structure
+        val file = fs.localFile(path)
+        if (st == null || !st.canInsertPages || file == null || file.length() != st.length || store.changedSince(path, version)) {
+            return pageOperation { NotebookPages.insertAfter(it, index) } to null
+        }
+        val t0 = System.nanoTime()
+        var after: PdfStructure? = null
+        val result = store.save(path, version) { out, conflict ->
+            if (conflict) {
+                // Changed elsewhere after all: the conflict copy must be complete on its own.
+                load { doc, length, source ->
+                    NotebookPages.insertAfter(doc, index)
+                    source().useRead { PdfSave.incremental(doc, it, length, out) }
+                }
+            } else {
+                file.inputStream().use { input -> copyExactly(input, out, st.length) }
+                after = PdfAppend.insertPage(st, index, out)
+            }
+        }
+        path = result.path
+        version = result.version
+        val next = after
+        if (next == null) {
+            structure = null
+            return result to null
+        }
+        structure = next
+        val opened = shiftForInsertedPage(index, next.pages[index + 1], strokes, images)
+        Log.i(TAG, "perf: page inserted directly in ${(System.nanoTime() - t0) / 1_000_000} ms")
+        return result to opened
+    }
+
+    /** The content after a page was inserted after page [after]: the pages below move down by the new page. */
+    private fun shiftForInsertedPage(after: Int, page: PdfStructure.Page, strokes: List<Stroke>, images: List<PlacedImage>): Opened {
+        val box = page.mediaBox!!.trim('[', ']').split(' ').map { it.toFloat() }
+        val sizes = layout.slots.map { it.width to it.height }.toMutableList().apply { add(after + 1, (box[2] - box[0]) to (box[3] - box[1])) }
+        val l = PageLayout(sizes)
+        val dy = l.slots[after + 1].height + l.gap
+        val moved = IdentityHashMap<Stroke, Stroke>()
+        val below = strokes.filter { pageOf(it) > after }
+        if (below.isNotEmpty()) {
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+            val pool = Executors.newFixedThreadPool(threads)
+            try {
+                val tasks = below.chunked(CHUNK).map { chunk -> pool.submit(Callable { chunk.map { it to StrokeOps.translate(it, 0f, dy) } }) }
+                for (t in tasks) for ((old, new) in t.get()) moved[old] = new
+            } finally {
+                pool.shutdown()
+            }
+        }
+        val movedImages = IdentityHashMap<PlacedImage, PlacedImage>()
+        for (img in images) if (pageOfImage(img) > after) movedImages[img] = img.movedBy(0f, dy)
+        index.insertPage(after + 1, moved)
+        savedImages = savedImages.entries.associate { (p, list) ->
+            (if (p > after) p + 1 else p) to list.map { movedImages[it] ?: it }
+        }
+        layout = l
+        return Opened(l, strokes.map { moved[it] ?: it }, images.map { movedImages[it] ?: it }, rotatedPages)
     }
 
     /** Deletes page [index] with its content (other pages are saved first). Reopen afterwards. */
