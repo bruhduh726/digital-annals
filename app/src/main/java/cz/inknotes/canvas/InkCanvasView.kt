@@ -190,11 +190,26 @@ class InkCanvasView(
     private var lineAngle = LineAngle.Result(0f, 0f, 0f, false)
 
     // Shapes: the stroke(s) being drawn or reshaped, and the reshape grabbed by a handle.
-    private var shapePreview: List<Stroke>? = null
+    /** Drawn as plain lines while the pen moves; turned into ink strokes when it lifts. */
+    private var shapePreview: List<Shapes.Outline>? = null
     private var reshapeEdit: Shapes.Edit? = null
     private var reshapeHandle = -1
     private var shapeEditKey = 0L
     private var shapeEditCache: Shapes.Edit? = null
+    /** Handles of [shapePreview] while reshaping (document x, y pairs). */
+    private var previewHandles: FloatArray? = null
+    /** The plot being drawn, so the preview is rebuilt only when its snapped layout changes. */
+    private var axesPreviewLayout: AxesLayout? = null
+
+    /**
+     * Line and shape previews follow the pen once per frame, not once per input event: the pen
+     * reports several times per frame, and each rebuild tessellates whole strokes (a plot's grid
+     * can be a hundred of them). Where the pen is going ([MotionEventPredictor]) is what the next
+     * frame shows, as for ink; the real end point is used when the pen lifts.
+     */
+    private var previewPending = false
+    private var previewX = 0f
+    private var previewY = 0f
 
     /** The region being snipped (document units), while [Mode.SNIP] runs. */
     private val snipRect = RectF()
@@ -769,17 +784,22 @@ class InkCanvasView(
                 committed.invalidate()
             }
             Mode.LINE -> {
+                event?.let { predictor.record(it) }
                 activeBrush = newBrush()
                 lineStartX = viewport.toDocX(startViewX); lineStartY = viewport.toDocY(startViewY)
                 updateLine(lastPenX, lastPenY)
             }
             Mode.SHAPE -> {
+                event?.let { predictor.record(it) }
                 activeBrush = newBrush()
                 lineStartX = viewport.toDocX(startViewX); lineStartY = viewport.toDocY(startViewY)
                 shapePreview = null
+                axesPreviewLayout = null
             }
             Mode.RESHAPE -> {
+                event?.let { predictor.record(it) }
                 shapePreview = null
+                previewHandles = null
                 bands.markDirty(selection)
                 committed.invalidate()
             }
@@ -868,13 +888,9 @@ class InkCanvasView(
                 rotateDelta = atan2(dy - rotateCenterY, dx - rotateCenterX) - rotateInitialAngle
                 overlay.invalidate()
             }
-            Mode.LINE -> {
+            Mode.LINE, Mode.SHAPE -> {
                 trackPen(event, index, x, y)
-                updateLine(x, y)
-            }
-            Mode.SHAPE -> {
-                trackPen(event, index, x, y)
-                updateShape(x, y)
+                queuePreview(event, x, y)
             }
             Mode.SNIP -> {
                 val x0 = viewport.toDocX(startViewX); val y0 = viewport.toDocY(startViewY)
@@ -883,10 +899,8 @@ class InkCanvasView(
                 overlay.invalidate()
             }
             Mode.RESHAPE -> {
-                val edit = reshapeEdit ?: return
-                shapePreview = edit.reshape(reshapeHandle, viewport.toDocX(x), viewport.toDocY(y))
-                if (edit is Shapes.LineEdit) lineAngle = edit.angle
-                overlay.invalidate()
+                lastPenX = x; lastPenY = y
+                queuePreview(event, x, y)
             }
             Mode.INK -> {
                 trackPen(event, index, x, y)
@@ -906,6 +920,38 @@ class InkCanvasView(
         }
     }
 
+    /** Notes where the line or shape preview should reach; it is rebuilt when the next frame is drawn. */
+    private fun queuePreview(event: MotionEvent, x: Float, y: Float) {
+        previewX = x; previewY = y
+        predictor.record(event)
+        if (usePrediction) predictor.predict()?.let { p ->
+            val i = p.findPointerIndex(activePointerId)
+            if (i >= 0) { previewX = p.getX(i); previewY = p.getY(i) }
+            p.recycle()
+        }
+        if (!previewPending) {
+            previewPending = true
+            overlay.invalidate()
+        }
+    }
+
+    /** Builds the queued preview (called while drawing a frame, so it must not invalidate). */
+    private fun buildPreview(viewX: Float, viewY: Float) {
+        previewPending = false
+        when (mode) {
+            Mode.LINE -> buildLine(viewX, viewY)
+            Mode.SHAPE -> buildShape(viewX, viewY)
+            Mode.RESHAPE -> {
+                val edit = reshapeEdit ?: return
+                val r = edit.reshape(reshapeHandle, viewport.toDocX(viewX), viewport.toDocY(viewY))
+                shapePreview = r.outlines
+                previewHandles = r.handles
+                if (edit is Shapes.LineEdit) lineAngle = edit.angle
+            }
+            else -> Unit
+        }
+    }
+
     private fun trackPen(event: MotionEvent, index: Int, x: Float, y: Float) {
         pathLengthPx += hypot(x - lastPenX, y - lastPenY)
         lastPenX = x; lastPenY = y
@@ -914,6 +960,8 @@ class InkCanvasView(
 
     private fun endGesture(event: MotionEvent) {
         removeCallbacks(holdRunnable)
+        // The preview may show a predicted or not yet drawn position: commit the real one.
+        if (mode == Mode.LINE || mode == Mode.SHAPE || (mode == Mode.RESHAPE && shapePreview != null)) buildPreview(lastPenX, lastPenY)
         when (mode) {
             Mode.ERASE -> {
                 if (erasedInGesture.isNotEmpty()) history.remove(erasedInGesture.toList())
@@ -925,7 +973,7 @@ class InkCanvasView(
             Mode.RESIZE -> finishResize()
             Mode.ROTATE -> finishRotate()
             Mode.LINE -> linePreview?.let { history.add(listOf(it)) }
-            Mode.SHAPE -> shapePreview?.let { history.add(it) }
+            Mode.SHAPE -> shapePreview?.let { history.add(Shapes.strokes(it)) }
             Mode.RESHAPE -> finishReshape()
             Mode.SNIP -> if (snipRect.width() * viewport.scale >= MIN_SNIP_PX && snipRect.height() * viewport.scale >= MIN_SNIP_PX) {
                 onSnip?.invoke(RectF(snipRect))
@@ -965,6 +1013,9 @@ class InkCanvasView(
         activeBrush = null
         linePreview = null
         shapePreview = null
+        previewHandles = null
+        previewPending = false
+        axesPreviewLayout = null
         reshapeEdit = null
         reshapeHandle = -1
         lasso.clear()
@@ -1007,16 +1058,20 @@ class InkCanvasView(
     }
 
     private fun updateLine(viewX: Float, viewY: Float) {
+        buildLine(viewX, viewY)
+        overlay.invalidate()
+    }
+
+    private fun buildLine(viewX: Float, viewY: Float) {
         val brush = activeBrush ?: return
         val pressure = if (pressureCount > 0) pressureSum / pressureCount else 0.5f
         lineAngle = LineAngle.measure(lineStartX, lineStartY, viewport.toDocX(viewX), viewport.toDocY(viewY))
         linePreview = StraightLine.build(brush, lineStartX, lineStartY, lineAngle.endX, lineAngle.endY, pressure)
-        overlay.invalidate()
     }
 
     // ---------------------------------------------------------------- shapes
 
-    private fun updateShape(viewX: Float, viewY: Float) {
+    private fun buildShape(viewX: Float, viewY: Float) {
         val brush = activeBrush ?: return
         val pressure = if (pressureCount > 0) pressureSum / pressureCount else 0.5f
         val x0 = lineStartX; val y0 = lineStartY
@@ -1033,13 +1088,18 @@ class InkCanvasView(
                 listOf(Shapes.circle(brush, x0 + sx * d / 2, y0 + sy * d / 2, d / 2, pressure))
             }
             Shapes.Tool.AXES -> {
-                val step = plotStepMm * unitsPerMm
-                val grid = Brush.createWithColorIntArgb(brushFamily, Shapes.GRID_COLOR, GRID_WIDTH_MM * unitsPerMm, BRUSH_EPSILON_PX / viewport.scale)
-                val arrow = maxOf(ARROW_MM * unitsPerMm, brush.size * 4)
-                Shapes.axes(brush, grid, AxesLayout.create(x0, y0, x1, y1, step), arrow, pressure)
+                val layout = AxesLayout.create(x0, y0, x1, y1, plotStepMm * unitsPerMm)
+                val current = shapePreview
+                // Snapped to whole cells: most pen moves leave the plot as it is.
+                if (layout == axesPreviewLayout && current != null) current else {
+                    axesPreviewLayout = layout
+                    val grid = Brush.createWithColorIntArgb(brushFamily, Shapes.GRID_COLOR, GRID_WIDTH_MM * unitsPerMm, BRUSH_EPSILON_PX / viewport.scale)
+                    val arrow = maxOf(ARROW_MM * unitsPerMm, brush.size * 4)
+                    Shapes.axes(brush, grid, layout, arrow, pressure)
+                }
             }
         }
-        overlay.invalidate()
+        if (shapePreview == null) axesPreviewLayout = null
     }
 
     /** The reshapable shape (or straight line) the selection is, cached while the selection stays the same. */
@@ -1067,7 +1127,7 @@ class InkCanvasView(
 
     private fun finishReshape() {
         val edit = reshapeEdit ?: return
-        val result = shapePreview ?: return
+        val result = Shapes.strokes(shapePreview ?: return)
         if (edit.source.size == 1 && result.size == 1) history.replace(mapOf(edit.source[0] to result[0]))
         else history.change(edit.source, result)
         selection.clear()
@@ -1294,6 +1354,19 @@ class InkCanvasView(
         return docSpaceTransform
     }
 
+    /** Ink widths by (brush size, pressure); see [inkWidth]. */
+    private val inkWidths = HashMap<Pair<Float, Float>, Float>()
+
+    /**
+     * How wide the pen brush of [brush]'s size draws at [pressure] (document units), measured
+     * on a short straight stroke, so a previewed outline matches the ink it becomes.
+     */
+    private fun inkWidth(brush: Brush, pressure: Float): Float = inkWidths.getOrPut(brush.size to pressure) {
+        if (inkWidths.size > 32) inkWidths.clear()
+        val box = StraightLine.build(brush, 0f, 0f, brush.size * 20, 0f, pressure).shape.computeBoundingBox()
+        box?.let { it.yMax - it.yMin } ?: brush.size
+    }
+
     private fun boundsOf(stroke: Stroke): Box? =
         boundsCache.getOrPut(stroke) { stroke.shape.computeBoundingBox() ?: return null }
 
@@ -1393,6 +1466,7 @@ class InkCanvasView(
         private val cornerPoints = FloatArray(10) // 4 box corners + the rotate handle, doc space then view space
 
         override fun onDraw(canvas: Canvas) {
+            if (previewPending) buildPreview(previewX, previewY)
             val resizingOrRotatingStrokes = (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.STROKES
             val resizingOrRotatingImage = (mode == Mode.RESIZE || mode == Mode.ROTATE) && handleTarget == HandleTarget.IMAGE
             val movingStrokes = mode == Mode.MOVE && dragging
@@ -1422,13 +1496,13 @@ class InkCanvasView(
                             if (stroke in selection) renderer.draw(canvas, stroke, scratchMatrix)
                         }
                     }
-                    shapes != null -> for (s in shapes) renderer.draw(canvas, s, docToView)
+                    shapes != null -> for (o in shapes) drawOutline(canvas, o)
                     else -> linePreview?.let { renderer.draw(canvas, it, docToView) }
                 }
                 canvas.restore()
             }
             if (linePreview != null || (mode == Mode.RESHAPE && reshapeEdit is Shapes.LineEdit && shapes != null)) drawAngleLabel(canvas)
-            if (mode == Mode.RESHAPE && shapes != null) Shapes.recognize(shapes)?.let { drawShapeHandles(canvas, it) }
+            if (mode == Mode.RESHAPE) previewHandles?.let { drawShapeHandles(canvas, it, reshapeEdit is Shapes.AxesEdit) }
 
             if (mode == Mode.SNIP) {
                 viewRect.set(viewport.toViewX(snipRect.left), viewport.toViewY(snipRect.top), viewport.toViewX(snipRect.right), viewport.toViewY(snipRect.bottom))
@@ -1447,6 +1521,24 @@ class InkCanvasView(
             if (!cursorX.isNaN() && (mode == Mode.ERASE || tool == Tool.ERASER)) {
                 canvas.drawCircle(cursorX, cursorY, eraserRadiusPx, cursorPaint)
             }
+        }
+
+        private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val outlinePath = Path()
+
+        /** A shape outline as the plain line its ink stroke will be; [canvas] is in document space. */
+        private fun drawOutline(canvas: Canvas, o: Shapes.Outline) {
+            val xy = o.xy
+            outlinePath.rewind()
+            outlinePath.moveTo(xy[0], xy[1])
+            for (i in 1 until xy.size / 2) outlinePath.lineTo(xy[2 * i], xy[2 * i + 1])
+            outlinePaint.color = o.brush.colorIntArgb
+            outlinePaint.strokeWidth = inkWidth(o.brush, o.pressure)
+            canvas.drawPath(outlinePath, outlinePaint)
         }
 
         /** [img] scaled/rotated/moved by the live gesture, while the committed layer hides the original. */
@@ -1512,7 +1604,7 @@ class InkCanvasView(
                 viewRect.set(viewport.toViewX(r.left) - pad, viewport.toViewY(r.top) - pad, viewport.toViewX(r.right) + pad, viewport.toViewY(r.bottom) + pad)
                 canvas.drawRect(viewRect, lassoFill)
                 canvas.drawRect(viewRect, lassoPaint)
-                drawShapeHandles(canvas, edit)
+                drawShapeHandles(canvas, edit.handles, edit is Shapes.AxesEdit)
                 return
             }
             val padDoc = SELECTION_PAD_PX / viewport.scale
@@ -1547,12 +1639,11 @@ class InkCanvasView(
         }
 
         /** The reshape handles of a shape: squares at corners and line ends, a circle at a plot's origin. */
-        private fun drawShapeHandles(canvas: Canvas, edit: Shapes.Edit) {
-            val h = edit.handles
+        private fun drawShapeHandles(canvas: Canvas, h: FloatArray, plot: Boolean) {
             val hs = HANDLE_SIZE_PX
-            for (i in 0 until edit.handleCount) {
+            for (i in 0 until h.size / 2) {
                 val x = viewport.toViewX(h[2 * i]); val y = viewport.toViewY(h[2 * i + 1])
-                if (edit is Shapes.AxesEdit && i == 4) {
+                if (plot && i == 4) {
                     canvas.drawCircle(x, y, hs * 1.3f, handleFill)
                     canvas.drawCircle(x, y, hs * 1.3f, handleStroke)
                 } else {

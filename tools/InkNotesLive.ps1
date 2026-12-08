@@ -208,7 +208,10 @@ $script:learnedFor = ""
 function Set-State([string]$state, [string]$text) {
     if ($script:state -eq $state) { return }
     $script:state = $state
-    $tray.Text = "InkNotes Live: $text"
+    # Windows refuses tray tooltips of 64 characters or more (an unhandled exception otherwise).
+    $tip = "InkNotes Live: $text"
+    if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+    $tray.Text = $tip
     if ($state -eq "waiting") { $tray.ShowBalloonTip(4000, "InkNotes Live", "Waiting for the tablet: USB, or Wi-Fi with wireless debugging on (right-click > Connect over Wi-Fi).", "Info") }
 }
 
@@ -233,7 +236,7 @@ function Check {
         Invoke-Adb @("-s", $serial, "forward", "tcp:$Port", "localabstract:inknotes-live") | Out-Null
     }
     $how = if ($usb) { "USB" } else { "Wi-Fi" }
-    Set-State "connected-$how" "connected over $how (double-click to open the viewer)"
+    Set-State "connected-$how" "on $how - double-click to open the viewer"
     if (-not $script:opened) { $script:opened = $true; Open-Viewer }
 }
 
