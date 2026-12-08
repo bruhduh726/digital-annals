@@ -47,6 +47,19 @@ class Recovery(private val dir: File) {
         fileFor(path).delete()
     }
 
+    /** Documents that have a copy. */
+    fun paths(): List<String> = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty().mapNotNull { f ->
+        runCatching { json.decodeFromString(Copy.serializer(), f.readText()).path }.getOrNull()
+    }
+
+    /** Re-keys the copy of [from] to [to] (the document moved); the new copy is written before the old one goes. */
+    fun move(from: String, to: String) {
+        if (from == to) return
+        val copy = find(from) ?: return
+        write(copy.copy(path = to))
+        delete(from)
+    }
+
     private fun fileFor(path: String): File {
         val hash = MessageDigest.getInstance("SHA-256").digest(path.toByteArray()).take(12).joinToString("") { "%02x".format(it) }
         return File(dir, "$hash.json")

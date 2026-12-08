@@ -10,7 +10,16 @@ import java.time.LocalDateTime
 sealed interface SyncScope {
     val path: String
 
+    /**
+     * On demand: the files below [path] that are on this device or were synced before. Files that
+     * exist only on the server stay there (the vault mirrors the whole Nextcloud, which can be huge).
+     */
     data class Folder(override val path: String) : SyncScope
+
+    /** Like [Folder], and also downloads every file that exists only on the server. */
+    data class Mirror(override val path: String) : SyncScope
+
+    /** One file; also downloads it if it exists only on the server (opening a cloud file). */
     data class File(override val path: String) : SyncScope
 }
 
@@ -31,6 +40,10 @@ sealed interface SyncScope {
  * Nothing is ever overwritten without being kept somewhere. Uploads use ETag preconditions so a
  * server change that lands mid-sync is not overwritten. State is saved after every file, so an
  * interrupted sync resumes cleanly.
+ *
+ * For [SyncScope.Folder] only the folders holding relevant files are listed (depth 1), walking
+ * down from the root and skipping folders whose ETag is unchanged since the last complete check
+ * ([SyncState.dirs]), so a sync with no server changes costs a single listing of the root.
  */
 class SyncEngine(
     private val local: VaultFs,
@@ -68,19 +81,36 @@ class SyncEngine(
 
     private class Planned(val path: String, val action: Action, val local: FileStamp?, val remote: RemoteEntry?, val known: SyncedFile?)
 
-    fun sync(scopes: List<SyncScope>, allowMassDeletion: Boolean = false, progress: (String) -> Unit = {}): Report {
+    /**
+     * @param thorough list every relevant folder even if its ETag is unchanged (for manual syncs,
+     *   in case a server does not propagate folder ETags, e.g. some external storages)
+     */
+    fun sync(
+        scopes: List<SyncScope>,
+        allowMassDeletion: Boolean = false,
+        thorough: Boolean = false,
+        progress: (String) -> Unit = {},
+    ): Report {
         val state = store.load()
         val localFiles = HashMap<String, FileStamp>()
         val remoteFiles = HashMap<String, RemoteEntry>()
         val paths = sortedSetOf<String>()
+        val mirrored = ArrayList<String>()
+        val onDemandFolders = ArrayList<String>()
+        val singleFiles = HashSet<String>()
 
         for (scope in scopes) {
             val p = scope.path.trim('/')
             when (scope) {
-                is SyncScope.Folder -> {
+                is SyncScope.Folder, is SyncScope.Mirror -> {
                     progress("Listing ${p.ifEmpty { "vault" }}…")
                     collectLocal(p, localFiles)
-                    collectRemote(p, remoteFiles)
+                    if (scope is SyncScope.Mirror) {
+                        collectRemote(p, remoteFiles)
+                        mirrored += p
+                    } else {
+                        onDemandFolders += p
+                    }
                     state.files.keys.filterTo(paths) { inFolder(it, p) }
                 }
                 is SyncScope.File -> {
@@ -88,11 +118,17 @@ class SyncEngine(
                     local.stat(p)?.let { localFiles[p] = it }
                     remote.stat(p)?.takeIf { !it.isDirectory }?.let { remoteFiles[p] = it }
                     if (p in state.files) paths += p
+                    singleFiles += p
                 }
             }
         }
         paths += localFiles.keys
         paths += remoteFiles.keys
+
+        // Server side of the on-demand files: only these paths are looked up, never the whole tree.
+        val lookup = paths.filter { p -> p !in singleFiles && mirrored.none { inFolder(p, it) } }
+        if (lookup.isNotEmpty()) progress("Checking the server…")
+        val listedDirs = lookupRemote(lookup, state, thorough, remoteFiles)
 
         // A changed modified time with unchanged content is not an edit (Android can reset mtimes
         // after renames): just remember the new stamp.
@@ -119,7 +155,7 @@ class SyncEngine(
 
         val uploaded = ArrayList<String>(); val downloaded = ArrayList<String>()
         val deletedLocal = ArrayList<String>(); val deletedRemote = ArrayList<String>()
-        val conflicts = ArrayList<String>(); val errors = ArrayList<String>()
+        val conflicts = ArrayList<String>(); val errors = ArrayList<String>(); val failed = ArrayList<String>()
         val ensuredDirs = HashSet<String>()
 
         fun ensureRemoteParent(path: String) {
@@ -149,7 +185,8 @@ class SyncEngine(
         }
 
         fun keepBoth(path: String, localStamp: FileStamp) {
-            val taken = { c: String -> local.exists(c) || c in remoteFiles || c in state.files }
+            // On demand, remoteFiles does not hold every server file: ask the server about the name too.
+            val taken = { c: String -> local.exists(c) || c in remoteFiles || c in state.files || remote.stat(c) != null }
             val copy = FileNames.unique(FileNames.conflictPath(path, now()), taken)
             check(local.stat(path) == localStamp) { "changed on this device during sync" }
             local.rename(path, copy)
@@ -193,10 +230,66 @@ class SyncEngine(
                 throw e
             } catch (e: Exception) {
                 errors += "$p: ${e.message ?: e.javaClass.simpleName}"
+                failed += p
             }
             store.save(state)
         }
+
+        // Remember folder ETags only where every remembered file below was checked and none failed,
+        // so a skipped folder never hides a pending change. A failure also forgets the ETags of the
+        // failed file's folders, so the next sync looks at them again.
+        for ((dir, etag) in listedDirs) {
+            val complete = onDemandFolders.any { dir == it || inFolder(dir, it) }
+            if (complete && failed.none { inFolder(it, dir) }) state.dirs[dir] = etag else state.dirs.remove(dir)
+        }
+        for (p in failed) ancestors(p).forEach { state.dirs.remove(it) }
+        state.dirs.keys.retainAll { d -> state.files.keys.any { inFolder(it, d) } }
+        store.save(state)
         return Report(uploaded, downloaded, deletedLocal, deletedRemote, conflicts, errors)
+    }
+
+    /**
+     * Fills [out] with the server entries of [paths] (absent = not on the server) by listing their
+     * folders, walking down from the root. A folder whose ETag matches [SyncState.dirs] is skipped
+     * and its remembered files are taken as unchanged, unless [thorough] or it holds a file that
+     * was never synced (such a name may already exist on the server). Returns the listed folders
+     * with their ETags.
+     */
+    private fun lookupRemote(paths: List<String>, state: SyncState, thorough: Boolean, out: MutableMap<String, RemoteEntry>): Map<String, String> {
+        if (paths.isEmpty()) return emptyMap()
+        val wanted = paths.toHashSet()
+        val needDirs = HashSet<String>()
+        for (p in paths) needDirs += ancestors(p)
+        val forced = HashSet<String>()
+        for (p in paths) if (p !in state.files) forced += ancestors(p)
+        val listed = HashMap<String, String>()
+
+        fun visit(dir: String) {
+            val entries = try {
+                remote.list(dir)
+            } catch (_: RemoteNotFoundException) {
+                return // the folder is gone: everything below is absent on the server
+            }
+            for (e in entries) {
+                if (!e.isDirectory) {
+                    if (e.path in wanted) out[e.path] = e
+                    continue
+                }
+                if (e.path !in needDirs) continue
+                if (!thorough && e.path !in forced && state.dirs[e.path] == e.etag) {
+                    for (p in paths) {
+                        if (!inFolder(p, e.path)) continue
+                        val s = state.files[p] ?: continue
+                        out[p] = RemoteEntry(p, false, s.etag, s.size)
+                    }
+                } else {
+                    listed[e.path] = e.etag
+                    visit(e.path)
+                }
+            }
+        }
+        visit("")
+        return listed
     }
 
     private fun plan(path: String, l: FileStamp?, r: RemoteEntry?, s: SyncedFile?): Planned? {
@@ -244,6 +337,12 @@ class SyncEngine(
     }
 
     private fun inFolder(path: String, folder: String) = folder.isEmpty() || path.startsWith("$folder/")
+
+    /** `a/b/c.md` -> `a`, `a/b` (the root is not included). */
+    private fun ancestors(path: String): List<String> {
+        val parts = path.split('/')
+        return (1 until parts.size).map { parts.subList(0, it).joinToString("/") }
+    }
 
     companion object {
         /** Deleting more than this many files, and more than this share of known files, needs confirmation. */

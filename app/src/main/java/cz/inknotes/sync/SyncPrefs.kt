@@ -49,15 +49,26 @@ class SyncPrefs(context: Context) {
         prefs.edit().remove("login_name").remove("user_id").remove("app_password").apply()
     }
 
-    /** Server folder that mirrors the vault root, relative to the user's files; null until chosen. */
-    var remoteFolder: String?
-        get() = prefs.getString("remote_folder", null)
-        set(v) = prefs.edit().putString("remote_folder", v?.trim('/')).apply()
+    /**
+     * Before the vault mirrored the whole Nextcloud: the server folder that mirrored the vault root
+     * (null if never chosen). Only read by [cz.inknotes.ui.RootLayoutMigration].
+     */
+    val legacyRemoteFolder: String?
+        get() = prefs.getString("remote_folder", null)?.trim('/')
 
-    /** Vault-relative folders to sync; "" means the whole vault. */
-    var syncedFolders: Set<String>
+    /** Before the vault mirrored the whole Nextcloud: vault-relative folders that synced ("" = all). */
+    val legacySyncedFolders: Set<String>
         get() = prefs.getStringSet("synced_folders", null) ?: setOf("")
-        set(v) = prefs.edit().putStringSet("synced_folders", v).apply()
+
+    /**
+     * Folders (relative to the Nextcloud root) kept completely on this device: files added on the
+     * server are downloaded by every sync. Everything else is downloaded only when opened.
+     */
+    var offlineFolders: Set<String>
+        get() = prefs.getStringSet("offline_folders", null) ?: emptySet()
+        set(v) {
+            prefs.edit().putStringSet("offline_folders", v).commit()
+        }
 
     var autoAfterSave: Boolean
         get() = prefs.getBoolean("auto_after_save", true)
@@ -67,7 +78,7 @@ class SyncPrefs(context: Context) {
         get() = prefs.getBoolean("auto_on_resume", true)
         set(v) = prefs.edit().putBoolean("auto_on_resume", v).apply()
 
-    val isReady: Boolean get() = account != null && remoteFolder != null
+    val isReady: Boolean get() = account != null
 }
 
 /** AES-GCM with a key that never leaves the Android Keystore. */

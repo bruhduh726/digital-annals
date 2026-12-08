@@ -1,20 +1,37 @@
 package cz.inknotes.ui
 
 import android.os.Environment
+import android.widget.Toast
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import cz.inknotes.markdown.NoteEmbeds
+import cz.inknotes.markdown.NoteFile
 import cz.inknotes.sync.SyncManager
 import cz.inknotes.sync.SyncPrefs
 import cz.inknotes.vault.FileVaultFs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /** Process-wide scope for file work that must finish even when a screen closes (saves). */
@@ -62,18 +79,79 @@ fun AppRoot(onImmersiveChanged: (Boolean) -> Unit, openRequest: String? = null) 
     var message by remember { mutableStateOf<GalleryMessage?>(null) }
     // Open notes keep their editor state (text, cursor, undo) while a sketch is being drawn.
     val editors = remember(vaultPath) { mutableStateMapOf<String, NoteEditorState>() }
+    var migrated by remember { mutableStateOf(RootLayoutMigration.isDone(context)) }
+    var downloading by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
 
     onImmersiveChanged(screen is Screen.Sketch || screen is Screen.Notebook)
 
     // Pull changes from other devices whenever the app comes to the foreground.
-    LifecycleResumeEffect(vaultPath) {
-        if (vaultUsable && SyncPrefs(context).autoOnResume) SyncManager.syncAll(context, manual = false)
+    LifecycleResumeEffect(vaultPath, migrated) {
+        if (vaultUsable && migrated && SyncPrefs(context).autoOnResume) SyncManager.syncAll(context, manual = false)
         onPauseOrDispose { }
     }
 
-    fun openNote(path: String) {
+    if (vaultUsable && !migrated) {
+        RootLayoutMigrationScreen(onDone = { folder ->
+            folder?.let { notesDir = it }
+            migrated = true
+        })
+        return
+    }
+
+    /**
+     * Opens [path] once it is on this device: a file that is only on the server is downloaded
+     * first (a note with the images it shows). Images missing from a local note are fetched in
+     * the background, for the next time it is shown.
+     */
+    fun whenLocal(path: String, open: () -> Unit) {
+        val f = fs ?: return
+        if (f.exists(path)) {
+            open()
+            if (path.endsWith(".md", ignoreCase = true) && SyncManager.isReady(context)) AppScope.launch {
+                val missing = runCatching { NoteEmbeds.imagePaths(path, NoteFile(f, path).load()) }.getOrDefault(emptyList()).filter { !f.exists(it) }
+                if (missing.isNotEmpty()) SyncManager.fetch(context, missing)
+            }
+            return
+        }
+        downloading = path
+        scope.launch {
+            val result = SyncManager.fetch(context, listOf(path))
+            if (path.endsWith(".md", ignoreCase = true) && f.exists(path)) {
+                val missing = withContext(Dispatchers.IO) {
+                    runCatching { NoteEmbeds.imagePaths(path, NoteFile(f, path).load()) }.getOrDefault(emptyList()).filter { !f.exists(it) }
+                }
+                if (missing.isNotEmpty()) SyncManager.fetch(context, missing)
+            }
+            if (downloading != path) return@launch // cancelled
+            downloading = null
+            if (f.exists(path)) open()
+            else {
+                val why = result.exceptionOrNull()?.message ?: result.getOrNull()?.errors?.firstOrNull() ?: "not found on the server"
+                Toast.makeText(context, "Could not download ${path.substringAfterLast('/')}: $why", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun openNote(path: String) = whenLocal(path) {
         prefs.addRecentNote(path)
         screen = if (isPdf(path)) Screen.Notebook(path) else Screen.Note(path)
+    }
+
+    downloading?.let { path ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Downloading") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(16.dp))
+                    Text(path.substringAfterLast('/'))
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { downloading = null }) { Text("Cancel") } },
+        )
     }
 
     when (val s = screen) {
@@ -98,7 +176,7 @@ fun AppRoot(onImmersiveChanged: (Boolean) -> Unit, openRequest: String? = null) 
             message = message,
             onMessageShown = { message = null },
             onOpenNote = ::openNote,
-            onOpenSketch = { screen = Screen.Sketch(it) },
+            onOpenSketch = { p -> whenLocal(p) { screen = Screen.Sketch(p) } },
             onNewSketch = { screen = Screen.Sketch(null) },
             onChangeVault = { screen = Screen.Setup },
             onOpenSync = { screen = Screen.Sync },

@@ -25,7 +25,19 @@ data class SyncedFile(
 }
 
 @Serializable
-data class SyncState(val files: MutableMap<String, SyncedFile> = sortedMapOf())
+data class SyncState(
+    val files: MutableMap<String, SyncedFile> = sortedMapOf(),
+    /**
+     * Folder ETags seen by the last sync that checked every remembered file below the folder.
+     * An unchanged folder ETag means nothing below it changed on the server, so it need not be listed.
+     */
+    val dirs: MutableMap<String, String> = sortedMapOf(),
+) {
+    fun snapshot() = SyncState(files.toSortedMap(), dirs.toSortedMap())
+
+    /** The same files under new paths (folder ETags are dropped: they will be listed afresh). */
+    fun remapped(remap: (String) -> String) = SyncState(files.mapKeysTo(sortedMapOf<String, SyncedFile>()) { remap(it.key) })
+}
 
 interface SyncStateStore {
     fun load(): SyncState
@@ -33,9 +45,9 @@ interface SyncStateStore {
 }
 
 class MemorySyncStateStore(private var state: SyncState = SyncState()) : SyncStateStore {
-    override fun load() = SyncState(state.files.toSortedMap())
+    override fun load() = state.snapshot()
     override fun save(state: SyncState) {
-        this.state = SyncState(state.files.toSortedMap())
+        this.state = state.snapshot()
     }
 }
 
@@ -46,7 +58,7 @@ class FileSyncStateStore(private val file: File) : SyncStateStore {
     override fun load(): SyncState =
         if (!file.exists()) SyncState()
         else runCatching { json.decodeFromString(SyncState.serializer(), file.readText()) }
-            .map { SyncState(it.files.toSortedMap()) }
+            .map { it.snapshot() }
             .getOrElse { SyncState() }
 
     override fun save(state: SyncState) {
