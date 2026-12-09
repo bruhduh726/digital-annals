@@ -1,9 +1,14 @@
-# Installing InkNotes (guide for people and AI agents)
+# Installing Digital Annals (guide for people and AI agents)
 
-This is a complete, step-by-step guide to build InkNotes from this repository on a PC and install
+Just want the app on a tablet? Download the APK from
+[Releases](https://github.com/bruhduh726/digital-annals/releases/latest) and open it on the tablet (see README, "For friends").
+No PC needed.
+
+This is a complete, step-by-step guide to build Digital Annals from this repository on a PC and install
 it on an Android tablet, and to set up the optional PC live viewer. It is written so an AI coding
 agent with shell access can follow it without other context. The app is called
-**"Digital Annals"** (launcher icon label **"DA"**); the package is `cz.inknotes`.
+**"Digital Annals"** (launcher icon label **"DA"**); the package is `cz.inknotes` (from its earlier
+name InkNotes, which is also why logs, file-format markers and some file names say "inknotes").
 
 ## 0. What you need
 
@@ -25,8 +30,8 @@ agent with shell access can follow it without other context. The app is called
 ## 2a. Build toolchain on Windows (scripted)
 
 ```powershell
-git clone https://github.com/bruhduh726/inknotes.git
-cd inknotes
+git clone https://github.com/bruhduh726/digital-annals.git
+cd digital-annals
 powershell -ExecutionPolicy Bypass -File tools\setup-windows.ps1
 ```
 
@@ -35,7 +40,7 @@ Temurin JDK 21 → `%USERPROFILE%\tools\jdk-21` (sets user `JAVA_HOME`), Android
 → `%LOCALAPPDATA%\Android\Sdk`, the SDK packages `platform-tools` (adb), `platforms;android-36`,
 `build-tools;35.0.0`, and writes `local.properties`. It shows the Android SDK licence, which the
 human must read and accept (an agent should not accept licences on the user's behalf; ask them).
-At the end it offers to create the "InkNotes Live" desktop shortcut (section 6).
+At the end it offers to create the "Digital Annals Live" desktop shortcut (section 6).
 
 Open a **new** terminal afterwards so `JAVA_HOME` is picked up. adb is then at
 `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` (it is not put on `PATH`).
@@ -62,8 +67,7 @@ From the repository root, with the tablet connected (`adb devices` must list it 
 ./gradlew installRelease          # Linux/macOS
 ```
 
-- Use the **release** build: it is shrunk (~5 MB) and much faster than a debug build. Both build
-  types are signed with the same committed key, so either installs over the other.
+- Use the **release** build: it is shrunk (~5 MB) and much faster than a debug build.
 - First build downloads Gradle 8.14.3 and dependencies (several minutes).
 - Alternative: `gradlew assembleRelease`, then
   `adb install -r app/build/outputs/apk/release/app-release.apk`.
@@ -83,21 +87,43 @@ switches it back on, and the port is the only listening TCP port between 30000 a
 `adb shell netstat -ltn`. If adb commands fail with `protocol fault (couldn't read status):
 connection reset`, the adb server is stuck: end all `adb.exe` processes and run `adb start-server`.
 
-### Signing key (important for updates)
+### Signing keys (important for updates)
 
-`app/signing/inknotes-debug.keystore` (password `android`) signs every build, so a build from any
-PC installs **over** an existing installation and keeps its settings and Nextcloud login. If the
-tablet has a copy signed with a different key, `adb install` fails with
-`INSTALL_FAILED_UPDATE_INCOMPATIBLE`; then the old app must be uninstalled first, which deletes the
-app's settings and its stored login (the notes themselves are ordinary files in the vault folder
-and are **not** deleted). Never uninstall on someone's tablet without asking them.
+Android installs an update only if it is signed with the same key as the installed app.
+
+- **Release key (private):** signs the APKs on GitHub Releases. It is never in git. A PC that
+  has it names it in the user's `~/.gradle/gradle.properties` (outside the repository):
+  ```
+  DA_RELEASE_STORE_FILE=C:/path/to/digital-annals-release.jks
+  DA_RELEASE_STORE_PASSWORD=...
+  DA_RELEASE_KEY_ALIAS=digital-annals
+  DA_RELEASE_KEY_PASSWORD=...
+  ```
+  Then `assembleRelease`/`installRelease` sign with it. Only the maintainer has this key.
+- **Development key (public):** `app/signing/inknotes-debug.keystore` (password `android`) signs
+  debug builds, and release builds on any PC without the properties above. Such builds install
+  over each other, but **not** over an app installed from Releases, and vice versa.
+
+If the keys don't match, `adb install` fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. The only
+way round is uninstalling first, which deletes the app's settings, its stored Nextcloud login and
+any rescue copies in its private storage (the notes themselves are ordinary files in the vault
+folder and are **not** deleted). Never uninstall on someone's tablet without asking them; on a
+friend's tablet with the Releases version, install updates from Releases instead.
+
+### Publishing a release (maintainer)
+
+1. Bump `versionCode` and `versionName` in `app/build.gradle.kts`.
+2. `gradlew testDebugUnitTest assembleRelease` on the PC with the release key; check the
+   signature: `java -jar <sdk>/build-tools/35.0.0/lib/apksigner.jar verify --print-certs
+   app/build/outputs/apk/release/app-release.apk` must show `CN=Digital Annals`.
+3. `gh release create v<version> "app/build/outputs/apk/release/app-release.apk#DigitalAnnals-<version>.apk" --title "Digital Annals <version>" --notes "..."`
 
 ## 4. First start on the tablet
 
 1. Open **DA**. The welcome screen asks for **All files access** (button "Grant all files access",
    Android's "Manage all files" permission): the notes are ordinary files in a folder you choose,
    readable by other apps (Markdown editors, PDF readers, sync tools).
-2. Choose the vault folder (e.g. `Documents/InkNotes`) → "Use as vault". An existing folder of
+2. Choose the vault folder (e.g. `Digital Annals`) → "Use as vault". An existing folder of
    Markdown notes works.
 3. Done: New note → Markdown or Handwritten (PDF notebook); SVG sketches live in the Sketches tab.
 
@@ -119,7 +145,7 @@ Shows the page open on the tablet in a browser window on the PC, live, over the 
 (USB or wireless debugging); nothing is exposed to the network.
 
 - **Windows:** `powershell -ExecutionPolicy Bypass -File tools\InkNotesLive.ps1 -InstallShortcut`
-  creates "InkNotes Live" on the Desktop and in the Start menu. It runs as a tray icon, waits for
+  creates "Digital Annals Live" on the Desktop and in the Start menu. It runs as a tray icon, waits for
   the tablet, keeps `adb forward tcp:8765 localabstract:inknotes-live` alive and opens the viewer.
   Right-click the tray icon → *Connect over Wi-Fi…* to type the wireless debugging address; while
   on USB it learns that address by itself. It looks for adb in `local.properties`' SDK,

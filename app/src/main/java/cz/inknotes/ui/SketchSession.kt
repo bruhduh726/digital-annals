@@ -50,7 +50,7 @@ class SketchSession(
         val bytes = fs.readBytes(p)
         val text = String(bytes, Charsets.UTF_8)
         val data = SvgReader.read(text)
-            ?: throw NotEditableException("${p.substringAfterLast('/')} was not made by InkNotes and has no editable strokes.")
+            ?: throw NotEditableException("${p.substringAfterLast('/')} was not made by Digital Annals and has no editable strokes.")
         version = stampBefore?.let { FileVersion.of(it, bytes) }
         return Loaded(data.strokes.map(InkConvert::fromModel), backgroundOf(data))
     }

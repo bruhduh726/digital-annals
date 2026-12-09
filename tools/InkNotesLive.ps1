@@ -1,6 +1,6 @@
-# InkNotes Live: the PC side of the live viewer, as a tray icon.
+# Digital Annals Live: the PC side of the live viewer, as a tray icon.
 #
-#   InkNotesLive.ps1                    run (normally started from the "InkNotes Live" shortcut)
+#   InkNotesLive.ps1                    run (normally started from the "Digital Annals Live" shortcut)
 #   InkNotesLive.ps1 -InstallShortcut   create the Desktop and Start menu shortcuts
 #
 # While running, it waits for the tablet (USB, or Wi-Fi with wireless debugging on), keeps the adb
@@ -55,16 +55,20 @@ if ($InstallShortcut) {
     Save-Icon
     $shell = New-Object -ComObject WScript.Shell
     $targets = @(
-        (Join-Path ([Environment]::GetFolderPath("Desktop")) "InkNotes Live.lnk"),
-        (Join-Path ([Environment]::GetFolderPath("Programs")) "InkNotes Live.lnk")
+        (Join-Path ([Environment]::GetFolderPath("Desktop")) "Digital Annals Live.lnk"),
+        (Join-Path ([Environment]::GetFolderPath("Programs")) "Digital Annals Live.lnk")
     )
+    # Shortcuts from before the app was renamed.
+    foreach ($old in @("Desktop", "Programs")) {
+        Remove-Item (Join-Path ([Environment]::GetFolderPath($old)) "InkNotes Live.lnk") -ErrorAction SilentlyContinue
+    }
     foreach ($lnk in $targets) {
         $s = $shell.CreateShortcut($lnk)
         $s.TargetPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
         $s.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`""
         $s.WorkingDirectory = $PSScriptRoot
         $s.IconLocation = $IconPath
-        $s.Description = "Show the tablet's InkNotes page on this PC (USB)"
+        $s.Description = "Show the page open in Digital Annals on this PC"
         $s.Save()
         Write-Host "Created $lnk"
     }
@@ -134,10 +138,10 @@ $adb = Find-Adb
 if (-not $adb) {
     $answer = [System.Windows.Forms.MessageBox]::Show(
         "adb (the Android USB tool) was not found on this PC.`n`nDownload it from Google now (about 7 MB)?",
-        "InkNotes Live", "YesNo", "Question")
+        "Digital Annals Live", "YesNo", "Question")
     if ($answer -eq "Yes") {
         try { Install-PlatformTools } catch {
-            [System.Windows.Forms.MessageBox]::Show("Download failed: $($_.Exception.Message)", "InkNotes Live") | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("Download failed: $($_.Exception.Message)", "Digital Annals Live") | Out-Null
         }
         $adb = Find-Adb
     }
@@ -182,14 +186,14 @@ function Learn-WifiAddress([string]$usbSerial) {
 function Ask-WifiAddress {
     Add-Type -AssemblyName Microsoft.VisualBasic
     $prompt = "On the tablet: Settings > System > Developer options > Wireless debugging.`nType the 'IP address & Port' shown there:"
-    $a = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, "InkNotes Live over Wi-Fi", (Get-WifiAddress)).Trim()
+    $a = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, "Digital Annals Live over Wi-Fi", (Get-WifiAddress)).Trim()
     if ($a -match "^\d+\.\d+\.\d+\.\d+:\d+$") { Set-WifiAddress $a; Start-Connect $a }
 }
 
 # ------------------------------------------------------------------ tray icon
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = [System.Drawing.Icon]::FromHandle((New-IconBitmap 32).GetHicon())
-$tray.Text = "InkNotes Live: starting"
+$tray.Text = "Digital Annals Live: starting"
 $tray.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $menu.Items.Add("Open viewer", $null, { Open-Viewer }) | Out-Null
@@ -209,10 +213,10 @@ function Set-State([string]$state, [string]$text) {
     if ($script:state -eq $state) { return }
     $script:state = $state
     # Windows refuses tray tooltips of 64 characters or more (an unhandled exception otherwise).
-    $tip = "InkNotes Live: $text"
+    $tip = "Digital Annals Live: $text"
     if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
     $tray.Text = $tip
-    if ($state -eq "waiting") { $tray.ShowBalloonTip(4000, "InkNotes Live", "Waiting for the tablet: USB, or Wi-Fi with wireless debugging on (right-click > Connect over Wi-Fi).", "Info") }
+    if ($state -eq "waiting") { $tray.ShowBalloonTip(4000, "Digital Annals Live", "Waiting for the tablet: USB, or Wi-Fi with wireless debugging on (right-click > Connect over Wi-Fi).", "Info") }
 }
 
 function Check {

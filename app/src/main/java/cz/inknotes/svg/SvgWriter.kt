@@ -28,7 +28,7 @@ object SvgWriter {
         val box = viewBox(outlines)
         val sb = StringBuilder(4096 + data.strokes.size * 2048)
         sb.append("""<?xml version="1.0" encoding="UTF-8"?>""").append('\n')
-        sb.append("<!-- Created with InkNotes. The editable strokes are stored in <metadata>. -->\n")
+        sb.append("<!-- Created with Digital Annals. The editable strokes are stored in <metadata>. -->\n")
         sb.append("""<svg xmlns="http://www.w3.org/2000/svg" version="1.1"""")
         sb.append(""" viewBox="${n(box.x)} ${n(box.y)} ${n(box.w)} ${n(box.h)}"""")
         sb.append(""" width="${n(box.w * PX_PER_UNIT)}" height="${n(box.h * PX_PER_UNIT)}">""").append('\n')

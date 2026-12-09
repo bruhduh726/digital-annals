@@ -1,5 +1,5 @@
 #!/bin/sh
-# InkNotes PC live viewer: connects to the tablet over USB and opens the viewer in the browser.
+# Digital Annals PC live viewer: connects to the tablet over USB and opens the viewer in the browser.
 set -e
 PORT=8765
 ADB="${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools/adb"

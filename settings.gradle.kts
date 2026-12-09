@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "InkNotes"
+rootProject.name = "DigitalAnnals"
 include(":app")

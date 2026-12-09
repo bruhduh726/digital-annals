@@ -68,7 +68,7 @@ fun VaultSetupScreen(currentVault: String?, onVaultChosen: (String) -> Unit, onC
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (currentVault == null) "Welcome to InkNotes" else "Choose vault folder") },
+                title = { Text(if (currentVault == null) "Welcome to Digital Annals" else "Choose vault folder") },
                 navigationIcon = {
                     if (onCancel != null) IconButton(onClick = onCancel) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 },
@@ -79,7 +79,7 @@ fun VaultSetupScreen(currentVault: String?, onVaultChosen: (String) -> Unit, onC
             if (!hasAccess) {
                 Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Text(
-                        "InkNotes keeps everything as ordinary files in one vault folder and can sync it with Nextcloud. " +
+                        "Digital Annals keeps everything as ordinary files in one vault folder and can sync it with Nextcloud. " +
                             "To read and write there quickly it needs \"All files access\". " +
                             "It only ever touches the vault folder you pick next.",
                     )
@@ -97,8 +97,10 @@ fun VaultSetupScreen(currentVault: String?, onVaultChosen: (String) -> Unit, onC
 }
 
 private val STORAGE_ROOT: File = Environment.getExternalStorageDirectory()
-/** Suggested vault: a plain folder that only InkNotes syncs. */
-private val DEFAULT_VAULT = File(STORAGE_ROOT, "InkNotes")
+/** Suggested vault: a plain folder that only this app syncs (the app's former name if that folder exists). */
+private val DEFAULT_VAULT: File
+    get() = File(STORAGE_ROOT, "InkNotes").takeIf { it.isDirectory && !File(STORAGE_ROOT, "Digital Annals").exists() }
+        ?: File(STORAGE_ROOT, "Digital Annals")
 
 @Composable
 private fun FolderPicker(startPath: String?, onChosen: (String) -> Unit) {
@@ -141,9 +143,9 @@ private fun FolderPicker(startPath: String?, onChosen: (String) -> Unit) {
         }
         if (dir.canonicalPath == STORAGE_ROOT.canonicalPath) {
             TextButton(
-                onClick = { DEFAULT_VAULT.mkdirs(); dir = DEFAULT_VAULT; refresh++ },
+                onClick = { val v = DEFAULT_VAULT; v.mkdirs(); dir = v; refresh++ },
                 modifier = Modifier.padding(horizontal = 8.dp),
-            ) { Text(if (DEFAULT_VAULT.isDirectory) "Open InkNotes folder" else "Create InkNotes folder") }
+            ) { val v = DEFAULT_VAULT; Text(if (v.isDirectory) "Open ${v.name} folder" else "Create ${v.name} folder") }
         }
         HorizontalDivider()
         LazyColumn(Modifier.weight(1f)) {

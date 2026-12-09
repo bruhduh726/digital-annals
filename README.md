@@ -1,11 +1,44 @@
-# InkNotes
+# Digital Annals
 
-Android handwriting app for a Markdown vault, built for a Lenovo Tab P11 Plus (Android 12) with
-the Lenovo Precision Pen 2. Sketches are SVG files embedded in Markdown notes; everything is
-ordinary files in one vault folder, optionally synced two-way with Nextcloud by the app itself
-(without Nextcloud it works fully offline). On the tablet the app is called "Digital Annals" (DA).
+Android handwriting app for a Markdown vault: handwritten PDF notebooks, SVG sketches embedded in
+Markdown notes, shapes and plots, all stored as ordinary files in one folder. Optionally synced
+two-way with Nextcloud by the app itself; without Nextcloud it works fully offline. Built on a
+Lenovo Tab P11 Plus (Android 12) with the Lenovo Precision Pen 2. The launcher icon is labelled
+"DA". (Earlier name: InkNotes, which still appears in the code's package `cz.inknotes` and in the
+file-format markers, so that existing notes keep working.)
 
-**Installing on another PC or tablet: see [INSTALL.md](INSTALL.md)** (step by step, also for AI agents).
+Free and open source under the [MIT licence](LICENSE).
+
+## For friends: installing the app
+
+1. On the tablet, open **[Releases](https://github.com/bruhduh726/digital-annals/releases/latest)** and download the
+   `.apk` file of the newest version.
+2. Open it. Android asks to allow installing apps from your browser or file manager: allow it,
+   then tap Install. (Play Protect may warn that the app is unknown; choose "Install anyway".)
+3. Open **DA**, grant "All files access" (the notes are normal files in a folder you choose) and
+   pick or create the notes folder.
+
+**Requirements:** Android 12 or newer, 64-bit (almost every tablet from the last years). A stylus
+is strongly recommended. Tested only on a Lenovo Tab P11 Plus with the Lenovo Precision Pen 2:
+on other tablets things may behave differently, so please report what you find. The pen's two side
+buttons are used as eraser (lower) and lasso (upper); pens with other buttons may not match yet.
+
+**Syncing your notes:**
+- **Nextcloud** (some universities and many self-hosters run one): built in. Settings menu →
+  "Nextcloud sync…". Notes are uploaded after each save and fetched when the app opens.
+- **Google Drive, OneDrive, Dropbox, another PC:** the notes folder is a plain folder, so a
+  folder-sync app can keep it in sync, e.g. *FolderSync*, *Autosync for Google Drive/OneDrive*, or
+  *Syncthing* (to your PC). Let only one tool sync the folder.
+- **Nothing:** everything works offline. Back the folder up now and then.
+
+**Updates:** install the new `.apk` from Releases over the old one; notes and settings stay. On
+GitHub, "Watch → Custom → Releases" notifies you about new versions. Only install Digital Annals
+APKs from this page: an APK from anywhere else is not this app.
+
+**Problems or ideas:** open an issue at https://github.com/bruhduh726/digital-annals/issues or message me.
+
+**Building it yourself / installing from a PC: see [INSTALL.md](INSTALL.md)** (step by step, also
+for AI agents).
 
 ## Status
 
@@ -19,7 +52,7 @@ ordinary files in one vault folder, optionally synced two-way with Nextcloud by 
 | P0 PDF spike (PdfBox-Android + PdfRenderer, see docs/P0-pdf-spike.md) | done |
 | M6 Handwritten notebooks (PDF, dot/line/grid paper, add/delete pages) | done |
 | Shapes (rectangle, circle, plot axes with grid; reshape by handles), snippets, images | done |
-| PC live viewer over USB or wireless debugging (tray app `tools/InkNotesLive.ps1`) | done |
+| PC live viewer over USB or wireless debugging (tray app `tools/InkNotesLive.ps1`, "Digital Annals Live") | done |
 | M5 PDF annotation → M7 polish | planned |
 
 ## Using it
@@ -36,7 +69,8 @@ ordinary files in one vault folder, optionally synced two-way with Nextcloud by 
   the clipboard button pastes it into any notebook.
 - **Notebooks**: New note → Handwritten creates a PDF (dots, lines, grid or blank). Ink is stored as
   standard PDF annotations, so it shows in any PDF reader; pages are added and deleted from the page bar.
-- **PC live viewer**: double-click **InkNotes Live** on the desktop (created by
+- **PC live viewer** (needs adb, i.e. Developer options: an advanced feature): double-click
+  **Digital Annals Live** on the desktop (created by
   `tools\InkNotesLive.ps1 -InstallShortcut`; the setup script offers it). It sits in the tray, waits
   for the tablet on USB or Wi-Fi (wireless debugging), keeps the connection alive and opens the viewer window, which shows the
   sketch or notebook open on the tablet with its own pan/zoom (wheel scrolls, Ctrl+wheel zooms,
@@ -61,8 +95,8 @@ ordinary files in one vault folder, optionally synced two-way with Nextcloud by 
 Short version; [INSTALL.md](INSTALL.md) has the full steps, Linux/macOS, Wi-Fi install and troubleshooting.
 
 ```powershell
-git clone https://github.com/bruhduh726/inknotes.git
-cd inknotes
+git clone https://github.com/bruhduh726/digital-annals.git
+cd digital-annals
 powershell -ExecutionPolicy Bypass -File tools\setup-windows.ps1
 .\gradlew installRelease
 ```
@@ -72,11 +106,12 @@ verifies the downloads' checksums, shows you the Android SDK license to accept, 
 `local.properties`. On the tablet: Settings → About → tap *Build number* 7× to enable developer
 options, then turn on *USB debugging* and accept the computer's key when you connect it.
 
-The debug signing key is committed (`app/signing/`), so a build from any computer installs over
-the existing app and keeps its settings and Nextcloud login.
+Signing: published APKs are signed with a private release key that is not in the repository.
+Builds on a computer without it are signed with the shared development key in `app/signing/`, so
+they install over each other but **not** over an app installed from Releases (see INSTALL.md).
 
 Install the **release** build for daily use: it is shrunk (~5 MB instead of ~80 MB) and much faster
-than a debug build. Both are signed with the same key, so either installs over the other.
+than a debug build.
 
 Unit tests: `.\gradlew testDebugUnitTest`
 

@@ -6,7 +6,7 @@ import kotlinx.serialization.json.Json
 object SvgReader {
 
     class UnsupportedVersionException(version: Int) :
-        Exception("This sketch was saved by a newer InkNotes (format $version). Update the app to edit it.")
+        Exception("This sketch was saved by a newer Digital Annals (format $version). Update the app to edit it.")
 
     private val json = Json { ignoreUnknownKeys = true }
     private val metadataRegex = Regex(

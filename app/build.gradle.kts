@@ -9,8 +9,12 @@ android {
     namespace = "cz.inknotes"
     compileSdk = 36
 
-    // One shared debug key (committed) so builds from any computer can update the installed app
-    // without uninstalling it (which would lose its settings and Nextcloud login).
+    // Two keys. The shared development key (committed, public) lets a build from any computer update
+    // a development install. Published APKs are signed with the private release key, which is never
+    // in git: its location and passwords come from DA_RELEASE_* properties in the user's
+    // ~/.gradle/gradle.properties (see INSTALL.md). Without them, release builds use the
+    // development key, so they cannot update an app installed from GitHub Releases.
+    val releaseStore = providers.gradleProperty("DA_RELEASE_STORE_FILE").orNull
     signingConfigs {
         getByName("debug") {
             storeFile = file("signing/inknotes-debug.keystore")
@@ -18,25 +22,31 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        if (releaseStore != null) create("release") {
+            storeFile = file(releaseStore)
+            storePassword = providers.gradleProperty("DA_RELEASE_STORE_PASSWORD").get()
+            keyAlias = providers.gradleProperty("DA_RELEASE_KEY_ALIAS").get()
+            keyPassword = providers.gradleProperty("DA_RELEASE_KEY_PASSWORD").get()
+        }
     }
 
     defaultConfig {
         applicationId = "cz.inknotes"
         minSdk = 31
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.5"
+        versionCode = 6
+        versionName = "0.6"
         ndk { abiFilters += "arm64-v8a" }
     }
 
     buildTypes {
         // The build to use: shrunk, optimized and not debuggable (much faster), signed with the
-        // same key as debug builds so either installs over the other.
+        // private release key when it is configured (see signingConfigs).
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (releaseStore != null) "release" else "debug")
         }
     }
     // PdfBox-Android ships fonts, font metrics and CJK character maps for drawing text. InkNotes

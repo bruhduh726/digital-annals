@@ -20,7 +20,7 @@ data class NextcloudAccount(val server: String, val loginName: String, val appPa
  */
 object NextcloudApi {
 
-    const val USER_AGENT = "InkNotes (Android)"
+    const val USER_AGENT = "Digital Annals (Android)"
 
     data class LoginFlow(val loginUrl: String, val pollEndpoint: String, val token: String)
 

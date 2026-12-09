@@ -138,8 +138,8 @@ fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Uni
                             Text("The vault is inside the Nextcloud app's folder", style = MaterialTheme.typography.titleSmall)
                         }
                         Text(
-                            "If both the Nextcloud app and InkNotes sync the same files they create duplicate " +
-                                "conflict copies. Choose a separate folder (e.g. Internal storage/InkNotes) as the vault; " +
+                            "If both the Nextcloud app and Digital Annals sync the same files they create duplicate " +
+                                "conflict copies. Choose a separate folder (e.g. Internal storage/Digital Annals) as the vault; " +
                                 "your notes are downloaded into it when you open them.",
                         )
                         OutlinedButton(onClick = onChangeVault) { Text("Change vault folder…") }
@@ -158,7 +158,7 @@ fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Uni
                 if (loginState == null) {
                     Button(enabled = server.isNotBlank(), onClick = ::startLogin) { Text("Log in with browser") }
                     Text(
-                        "You sign in on your Nextcloud's own page. InkNotes receives an app password (stored encrypted) " +
+                        "You sign in on your Nextcloud's own page. Digital Annals receives an app password (stored encrypted) " +
                             "that you can revoke in Nextcloud under Settings → Security.",
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -201,7 +201,7 @@ fun SyncSettingsScreen(fs: VaultFs, onChangeVault: () -> Unit, onBack: () -> Uni
                 HorizontalDivider()
                 Section("Automatic sync")
                 SwitchRow2("After saving a sketch", afterSave) { afterSave = it; prefs.autoAfterSave = it }
-                SwitchRow2("When InkNotes opens or comes back", onResume) { onResume = it; prefs.autoOnResume = it }
+                SwitchRow2("When the app opens or comes back", onResume) { onResume = it; prefs.autoOnResume = it }
 
                 HorizontalDivider()
                 Row(verticalAlignment = Alignment.CenterVertically) {

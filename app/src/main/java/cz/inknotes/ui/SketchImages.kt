@@ -39,7 +39,7 @@ class NoteImages(private val fs: VaultFs) {
         return when (path.substringAfterLast('.').lowercase()) {
             "svg" -> {
                 val data = SvgReader.read(String(bytes, Charsets.UTF_8))
-                    ?: return NoteImage.Unavailable("SVG not made by InkNotes (open it on the PC)")
+                    ?: return NoteImage.Unavailable("SVG not made by Digital Annals (open it on the PC)")
                 val strokes = data.strokes.map(InkConvert::fromModel)
                 NoteImage.Sketch(strokes, SvgWriter.viewBox(strokes.map(InkConvert::outlines)))
             }

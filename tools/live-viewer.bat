@@ -1,6 +1,6 @@
 @echo off
-rem InkNotes PC live viewer: connects to the tablet over USB and opens the viewer in the browser.
-rem The tablet must be connected with USB debugging allowed, and InkNotes must be running.
+rem Digital Annals PC live viewer: connects to the tablet over USB and opens the viewer in the browser.
+rem The tablet must be connected with USB debugging allowed, and Digital Annals must be running.
 setlocal
 set PORT=8765
 set ADB=%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe

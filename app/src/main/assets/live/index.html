@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>InkNotes Live</title>
+<title>Digital Annals Live</title>
 <style>
   :root { --bar: #f6f7f9; --line: #d8dde3; --text: #1f2328; --muted: #59636e; --accent: #1e88e5; --desk: #dadce0; }
   html, body { margin: 0; height: 100%; overflow: hidden; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; color: var(--text); background: var(--desk); }
@@ -34,7 +34,7 @@
 </head>
 <body>
 <header>
-  <span id="title">InkNotes Live</span>
+  <span id="title">Digital Annals Live</span>
   <span id="status">Connecting…</span>
   <span class="spacer"></span>
   <span id="help"><kbd>Wheel</kbd> scroll · <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> zoom · drag to pan · drag the blue frame to move the tablet · drop an image to insert it · <kbd>F</kbd> fit · <kbd>T</kbd> follow</span>
@@ -46,7 +46,7 @@
   <button id="follow" title="Show what the tablet shows (T)">Follow tablet</button>
 </header>
 <canvas id="c"></canvas>
-<div id="empty">Nothing is open on the tablet.<br>Open a notebook or a sketch in InkNotes.</div>
+<div id="empty">Nothing is open on the tablet.<br>Open a notebook or a sketch in Digital Annals.</div>
 <script>
 "use strict";
 const cv = document.getElementById("c"), ctx = cv.getContext("2d");
@@ -250,8 +250,8 @@ async function loadDoc(wait) {
   doc = d; version = 0;
   if (changed) { strokes.clear(); contentBottom = 0; images.clear(); placed = []; placedVersion = -1; placedBitmaps.clear(); }
   el("empty").style.display = doc ? "none" : "flex";
-  el("title").textContent = doc ? doc.title : "InkNotes Live";
-  document.title = doc ? doc.title + " · InkNotes Live" : "InkNotes Live";
+  el("title").textContent = doc ? doc.title : "Digital Annals Live";
+  document.title = doc ? doc.title + " · Digital Annals Live" : "Digital Annals Live";
   // Keep the reader's position when the same file is reopened (e.g. after adding a page).
   if (doc && changed && !sameFile) fitWidth(0);
   dirty = true;
@@ -275,7 +275,7 @@ async function changesLoop() {
       version = ch.version;
       if (ch.added.length || ch.removed.length || ch.reset) dirty = true;
     } catch (e) {
-      setStatus("Tablet not connected — plug it in via USB and open InkNotes", "off");
+      setStatus("Tablet not connected — connect it (USB or wireless debugging) and open Digital Annals", "off");
       doc = null;
       await sleep(2000);
     }

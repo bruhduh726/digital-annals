@@ -1,4 +1,4 @@
-# Installs the build toolchain for InkNotes on a Windows PC, without admin rights:
+# Installs the build toolchain for Digital Annals on a Windows PC, without admin rights:
 #   - Eclipse Temurin JDK 21           -> %USERPROFILE%\tools\jdk-21   (sets user JAVA_HOME)
 #   - Android command-line tools        -> %LOCALAPPDATA%\Android\Sdk
 #   - SDK packages: platform-tools (adb), platforms;android-36, build-tools;35.0.0
@@ -80,5 +80,5 @@ Write-Host "Done. Connect the tablet (USB debugging on) and run:" -ForegroundCol
 Write-Host "  .\gradlew installRelease"
 Write-Host "adb is at $SdkDir\platform-tools\adb.exe"
 Write-Host ""
-$answer = Read-Host "Create the 'InkNotes Live' desktop shortcut for the PC live viewer? [Y/n]"
+$answer = Read-Host "Create the 'Digital Annals Live' desktop shortcut for the PC live viewer? [Y/n]"
 if ($answer -notmatch '^[nN]') { & (Join-Path $PSScriptRoot "InkNotesLive.ps1") -InstallShortcut }
