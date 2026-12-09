@@ -29,6 +29,10 @@
   #empty { position: fixed; inset: 44px 0 0 0; display: none; align-items: center; justify-content: center; color: var(--muted); font-size: 16px; text-align: center; }
   kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; background: #fff; font-size: 12px; }
   #help { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  #offline { position: fixed; inset: 44px 0 0 0; display: none; align-items: center; justify-content: center; background: rgba(240,241,244,.92); z-index: 5; }
+  #offline > div { max-width: 560px; background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 18px 22px; font-size: 14px; line-height: 1.5; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+  #offline b { font-size: 16px; }
+  #offline ul { padding-left: 20px; margin: 10px 0; }
   @media (max-width: 900px) { #help { display: none; } }
 </style>
 </head>
@@ -47,6 +51,18 @@
 </header>
 <canvas id="c"></canvas>
 <div id="empty">Nothing is open on the tablet.<br>Open a notebook or a sketch in Digital Annals.</div>
+<div id="offline"><div>
+  <b>The tablet is not answering</b>
+  <ul>
+    <li>Is <b>Digital Annals</b> open on the tablet?</li>
+    <li><b>USB:</b> is the cable plugged in, and is USB debugging on (Settings → System → Developer options)?</li>
+    <li><b>Wi-Fi:</b> Android turns <i>Wireless debugging</i> off by itself after sleep or a network change.
+      Turn it on again (Developer options → Wireless debugging) and reconnect: right-click the
+      <i>Digital Annals Live</i> tray icon → <i>Connect over Wi-Fi…</i> and type the address shown there.</li>
+  </ul>
+  The <i>Digital Annals Live</i> tray icon on this PC shows exactly what is wrong and what to do: double-click it.
+  This page reconnects by itself.
+</div></div>
 <script>
 "use strict";
 const cv = document.getElementById("c"), ctx = cv.getContext("2d");
@@ -234,7 +250,10 @@ function addStroke(s) {
   if (maxY > contentBottom) contentBottom = maxY;
 }
 
-function setStatus(text, cls) { const s = el("status"); s.textContent = text; s.className = cls || ""; }
+function setStatus(text, cls) {
+  const s = el("status"); s.textContent = text; s.className = cls || "";
+  el("offline").style.display = cls === "off" ? "flex" : "none";
+}
 
 async function getJson(url) {
   const r = await fetch(url, { cache: "no-store" });
@@ -275,7 +294,7 @@ async function changesLoop() {
       version = ch.version;
       if (ch.added.length || ch.removed.length || ch.reset) dirty = true;
     } catch (e) {
-      setStatus("Tablet not connected — connect it (USB or wireless debugging) and open Digital Annals", "off");
+      setStatus("Tablet not connected", "off");
       doc = null;
       await sleep(2000);
     }

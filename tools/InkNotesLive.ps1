@@ -164,13 +164,6 @@ $script:lastConnectTry = [DateTime]::MinValue
 function Get-WifiAddress { if (Test-Path $WifiFile) { (Get-Content $WifiFile -TotalCount 1).Trim() } else { "" } }
 function Set-WifiAddress([string]$a) { New-Item -ItemType Directory -Force $DataDir | Out-Null; Set-Content -Path $WifiFile -Value $a -Encoding ascii }
 
-function Start-Connect([string]$address) {
-    # adb connect can hang for seconds on an unreachable address: never wait for it here.
-    if (-not $address) { return }
-    $script:lastConnectTry = Get-Date
-    Start-Process -FilePath $adb -ArgumentList @("connect", $address) -WindowStyle Hidden | Out-Null
-}
-
 function Learn-WifiAddress([string]$usbSerial) {
     # The tablet's Wi-Fi IP, and the port adbd listens on for wireless debugging (the only
     # listening TCP port in the debugging range; a wrong guess just fails to connect).
@@ -185,10 +178,309 @@ function Learn-WifiAddress([string]$usbSerial) {
 
 function Ask-WifiAddress {
     Add-Type -AssemblyName Microsoft.VisualBasic
-    $prompt = "On the tablet: Settings > System > Developer options > Wireless debugging.`nType the 'IP address & Port' shown there:"
+    $prompt = "On the tablet: Settings > System > Developer options > Wireless debugging (turn it on).`n`nType the 'IP address & Port' shown there, e.g. 192.168.0.12:41051:"
     $a = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, "Digital Annals Live over Wi-Fi", (Get-WifiAddress)).Trim()
-    if ($a -match "^\d+\.\d+\.\d+\.\d+:\d+$") { Set-WifiAddress $a; Start-Connect $a }
+    if (-not $a) { return }
+    if ($a -match "^\d+\.\d+\.\d+\.\d+:\d+$") {
+        Set-WifiAddress $a
+        Write-Log "Connecting to $a ..."
+        Start-Connect $a
+    } else {
+        Write-Log "'$a' is not an address like 192.168.0.12:41051"
+    }
 }
+
+function Ask-Pair {
+    # Needed once per PC for Wi-Fi only (a PC already allowed over USB usually needs no pairing).
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $prompt = "On the tablet: Developer options > Wireless debugging > 'Pair device with pairing code'.`n`n" +
+        "Type the pairing 'IP address & Port' and the 6-digit code shown there, separated by a space, e.g.`n192.168.0.12:37123 482915"
+    $a = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, "Pair this PC with the tablet", "").Trim()
+    if (-not $a) { return }
+    if ($a -notmatch "^(\d+\.\d+\.\d+\.\d+:\d+)\s+(\d{6})$") { Write-Log "Pairing: expected 'IP:port code', got '$a'"; return }
+    Write-Log "Pairing with $($Matches[1]) ..."
+    $out = Invoke-Adb @("pair", $Matches[1], $Matches[2])
+    Write-Log ("Pairing: " + ($out -replace "\s+", " "))
+    Write-Log "Now click 'Connect over Wi-Fi...' and type the address from the Wireless debugging screen (not the pairing one)."
+}
+
+# ------------------------------------------------------------------ state and log
+$script:state = ""
+$script:stateTitle = "Starting..."
+$script:stateHelp = ""
+$script:opened = $false
+$script:learnedFor = ""
+$script:appOkFor = ""          # serial whose app answered; checked again when the device changes
+$script:connectProc = $null
+$script:connectOut = Join-Path $env:TEMP "digital-annals-live-connect.txt"
+$script:lastAdbRestart = [DateTime]::MinValue
+$script:checks = 0
+$script:target = $null
+$script:log = New-Object System.Collections.Generic.List[string]
+
+function Write-Log([string]$line) {
+    $entry = "{0:HH:mm:ss}  {1}" -f (Get-Date), $line
+    $script:log.Add($entry)
+    if ($script:log.Count -gt 300) { $script:log.RemoveAt(0) }
+    if ($script:helpForm -and -not $script:helpForm.IsDisposed) {
+        $script:logBox.Items.Add($entry) | Out-Null
+        $script:logBox.TopIndex = [Math]::Max(0, $script:logBox.Items.Count - 1)
+    }
+}
+
+$HelpUsb = @"
+Over USB:
+  1. Connect the tablet with a USB data cable (some cables only charge).
+  2. On the tablet, turn on USB debugging: Settings > System > Developer options > USB debugging.
+     No Developer options? Settings > About tablet > tap "Build number" 7 times.
+  3. Unlock the tablet and accept "Allow USB debugging?" (tick "Always allow from this computer").
+"@
+
+$HelpWifi = @"
+Over Wi-Fi (tablet and PC on the same network):
+  1. On the tablet: Developer options > Wireless debugging > On.
+     Android turns it off by itself after sleep or a Wi-Fi change, and the port changes each time.
+  2. Click "Connect over Wi-Fi..." and type the "IP address & Port" shown on that screen.
+  3. If the connection is refused on a new PC: tap "Pair device with pairing code" on the tablet
+     and click "Pair...".
+  Tip: connect USB once. This app then learns the Wi-Fi address by itself, and
+  "Turn on wireless debugging" can switch it on for you while the cable is in.
+"@
+
+function Set-State([string]$state, [string]$tip, [string]$title, [string]$help) {
+    $script:stateTitle = $title
+    $script:stateHelp = $help
+    if ($script:state -ne $state) {
+        $script:state = $state
+        # Windows refuses tray tooltips of 64 characters or more (an unhandled exception otherwise).
+        $t = "Digital Annals Live: $tip"
+        if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
+        $tray.Text = $t
+        Write-Log $title
+    }
+    Update-Help
+}
+
+function Test-App {
+    # The tablet app answers on the forwarded port only while it runs.
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("${Url}api/doc")
+        $req.Timeout = 2500
+        $req.ReadWriteTimeout = 2500
+        $resp = $req.GetResponse()
+        $resp.Close()
+        return $true
+    } catch { return $false }
+}
+
+function Restart-Adb {
+    $script:lastAdbRestart = Get-Date
+    Write-Log "adb is not responding properly: restarting it"
+    Invoke-Adb @("kill-server") | Out-Null
+    Get-Process adb -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Invoke-Adb @("start-server") | Out-Null
+}
+
+function Poll-Connect {
+    # Result of the last background 'adb connect'.
+    $p = $script:connectProc
+    if (-not $p -or -not $p.HasExited) { return }
+    $script:connectProc = $null
+    $out = if (Test-Path $script:connectOut) { (Get-Content $script:connectOut -Raw) } else { "" }
+    if ($out) { $out = ($out -replace "\s+", " ").Trim() }
+    if ($out -and $out -ne $script:lastConnectResult) { Write-Log "Wi-Fi: $out" }
+    $script:lastConnectResult = $out
+}
+
+function Start-Connect([string]$address) {
+    # adb connect can hang for seconds on an unreachable address: run it in the background and
+    # read its answer on a later check.
+    if (-not $address -or $script:connectProc) { return }
+    $script:lastConnectTry = Get-Date
+    $script:connectProc = Start-Process -FilePath $adb -ArgumentList @("connect", $address) -WindowStyle Hidden `
+        -RedirectStandardOutput $script:connectOut -PassThru
+}
+
+function Check {
+    $script:checks++
+    Poll-Connect
+    $raw = Invoke-Adb @("devices")
+    if ($raw -match "protocol fault|cannot connect to daemon|failed to start daemon") {
+        if (((Get-Date) - $script:lastAdbRestart).TotalSeconds -ge 30) { Restart-Adb }
+        Set-State "adb" "adb is restarting" "adb (the Android connection tool) had a problem" `
+            "It is being restarted automatically. If this message stays, unplug the tablet, wait a moment and plug it in again."
+        return
+    }
+    # "serial<TAB>state" lines; Wi-Fi devices are "ip:port".
+    $devices = @($raw -split "`r?`n" | Where-Object { $_ -match "^(\S+)\s+(device|unauthorized|offline)$" } |
+        ForEach-Object { [pscustomobject]@{ Serial = ($_ -split "\s+")[0]; State = ($_ -split "\s+")[1] } })
+    $usb = $devices | Where-Object { $_.State -eq "device" -and $_.Serial -notmatch ":" } | Select-Object -First 1
+    $wifi = $devices | Where-Object { $_.State -eq "device" -and $_.Serial -match ":" } | Select-Object -First 1
+    $target = if ($usb) { $usb } else { $wifi }
+    $script:target = $target
+    if (-not $target) {
+        $script:appOkFor = ""
+        if ($devices | Where-Object { $_.State -eq "unauthorized" }) {
+            Set-State "unauthorized" "allow debugging on the tablet" "The tablet is asking whether to trust this PC" (
+                "Unlock the tablet and accept ""Allow USB debugging?"" (tick ""Always allow from this computer"").`r`n`r`n" +
+                "No prompt? Unplug the cable and plug it in again. If it still does not appear: Developer options >" +
+                " ""Revoke USB debugging authorizations"", then reconnect.")
+            return
+        }
+        if ($devices | Where-Object { $_.State -eq "offline" }) {
+            if (((Get-Date) - $script:lastAdbRestart).TotalSeconds -ge 60) { Restart-Adb }
+            Set-State "offline" "tablet not responding" "The tablet is connected but not responding" (
+                "Unlock the tablet. If this stays: unplug and reconnect the cable, or turn USB debugging (or Wireless" +
+                " debugging) off and on again in Developer options.")
+            return
+        }
+        $addr = Get-WifiAddress
+        $wifiNote = if ($addr) {
+            $r = if ($script:lastConnectResult) { "Last answer: $($script:lastConnectResult)" } else { "No answer yet." }
+            "`r`n`r`nTrying the remembered Wi-Fi address $addr every 20 s. $r`r`nIf Wireless debugging was switched on again, its port has changed: use ""Connect over Wi-Fi..."" with the new address."
+        } else { "" }
+        Set-State "waiting" "waiting for the tablet (USB or Wi-Fi)" "Tablet not found" (
+            (($HelpUsb + "`n`n" + $HelpWifi) -replace "`r?`n", "`r`n") + $wifiNote)
+        if (((Get-Date) - $script:lastConnectTry).TotalSeconds -ge 20) { Start-Connect $addr }
+        # Opened from the shortcut and nothing there: show what to do.
+        if ($script:checks -eq 3 -and -not $script:helpShownOnce) { Show-Help }
+        return
+    }
+    if ($usb -and $script:learnedFor -ne $usb.Serial) {
+        $script:learnedFor = $usb.Serial
+        $before = Get-WifiAddress
+        Learn-WifiAddress $usb.Serial
+        $after = Get-WifiAddress
+        if ($after -and $after -ne $before) { Write-Log "Learned the tablet's Wi-Fi address: $after" }
+    }
+    $serial = $target.Serial
+    $list = Invoke-Adb @("forward", "--list")
+    if (-not ($list -split "`r?`n" | Where-Object { $_.StartsWith("$serial ") -and $_.Contains($Forward) })) {
+        Invoke-Adb @("forward", "--remove", "tcp:$Port") | Out-Null
+        Invoke-Adb @("-s", $serial, "forward", "tcp:$Port", "localabstract:inknotes-live") | Out-Null
+        $script:appOkFor = ""
+    }
+    $how = if ($usb) { "USB" } else { "Wi-Fi" }
+    if ($script:appOkFor -ne $serial) {
+        if (-not (Test-App)) {
+            Set-State "noapp-$how" "on $how, open the app on the tablet" "Tablet connected over $how, but Digital Annals is not running" (
+                "Open Digital Annals (DA) on the tablet, or click ""Start the app on the tablet"".`r`n`r`n" +
+                "If it is open and this stays: the installed version may be older than the live viewer; update the app.")
+            return
+        }
+        $script:appOkFor = $serial
+    }
+    Set-State "connected-$how" "on $how - double-click to open the viewer" "Connected over $how" (
+        "The viewer shows the page open on the tablet. Double-click the tray icon to open it again.`r`n`r`n" +
+        "If the viewer says the tablet is not answering, make sure Digital Annals is open on the tablet.")
+    if (-not $script:opened) { $script:opened = $true; Open-Viewer }
+}
+
+# ------------------------------------------------------------------ connection window
+$script:helpForm = $null
+$script:helpShownOnce = $false
+
+function Update-Help {
+    $f = $script:helpForm
+    if (-not $f -or $f.IsDisposed) { return }
+    $script:titleLabel.Text = $script:stateTitle
+    if ($script:helpBox.Text -ne $script:stateHelp) {
+        $script:helpBox.Text = $script:stateHelp
+        $script:helpBox.SelectionStart = 0; $script:helpBox.SelectionLength = 0
+    }
+    $connected = $script:state -like "connected-*"
+    $script:titleLabel.ForeColor = if ($connected) { [System.Drawing.Color]::FromArgb(0x2E, 0x7D, 0x32) } else { [System.Drawing.Color]::FromArgb(0xC6, 0x28, 0x28) }
+    $script:viewerButton.Enabled = $connected
+    $script:startAppButton.Enabled = [bool]$script:target
+    $script:wifiOnButton.Enabled = [bool]($script:target -and $script:target.Serial -notmatch ":")
+}
+
+function Show-Help {
+    $script:helpShownOnce = $true
+    if ($script:helpForm -and -not $script:helpForm.IsDisposed) { $script:helpForm.Activate(); return }
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = "Digital Annals Live - connection"
+    $f.Icon = $tray.Icon
+    $f.Size = New-Object System.Drawing.Size(720, 640)
+    $f.MinimumSize = New-Object System.Drawing.Size(560, 480)
+    $f.StartPosition = "CenterScreen"
+    $f.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+
+    $layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $layout.Dock = "Fill"; $layout.Padding = New-Object System.Windows.Forms.Padding(12)
+    $layout.ColumnCount = 1; $layout.RowCount = 5
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("Percent", 60)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("Percent", 40)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
+
+    $script:titleLabel = New-Object System.Windows.Forms.Label
+    $script:titleLabel.AutoSize = $true
+    $script:titleLabel.Font = New-Object System.Drawing.Font("Segoe UI", 13, [System.Drawing.FontStyle]::Bold)
+    $script:titleLabel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+
+    $script:helpBox = New-Object System.Windows.Forms.TextBox
+    $script:helpBox.Multiline = $true; $script:helpBox.ReadOnly = $true; $script:helpBox.Dock = "Fill"
+    $script:helpBox.ScrollBars = "Vertical"; $script:helpBox.BackColor = [System.Drawing.SystemColors]::Window
+    $script:helpBox.Font = New-Object System.Drawing.Font("Segoe UI", 10)
+    $script:helpBox.TabStop = $false
+
+    $logLabel = New-Object System.Windows.Forms.Label
+    $logLabel.Text = "Log"; $logLabel.AutoSize = $true; $logLabel.Margin = New-Object System.Windows.Forms.Padding(0, 10, 0, 2)
+
+    $script:logBox = New-Object System.Windows.Forms.ListBox
+    $script:logBox.Dock = "Fill"; $script:logBox.IntegralHeight = $false; $script:logBox.HorizontalScrollbar = $true
+    $script:logBox.Font = New-Object System.Drawing.Font("Consolas", 9)
+    foreach ($l in $script:log) { [void]$script:logBox.Items.Add($l) }
+    $script:logBox.TopIndex = [Math]::Max(0, $script:logBox.Items.Count - 1)
+
+    $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
+    $buttons.AutoSize = $true; $buttons.Dock = "Fill"; $buttons.Margin = New-Object System.Windows.Forms.Padding(0, 10, 0, 0)
+    function New-Button([string]$text, [scriptblock]$action) {
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text = $text; $b.AutoSize = $true; $b.Padding = New-Object System.Windows.Forms.Padding(6, 2, 6, 2)
+        $b.add_Click($action)
+        [void]$buttons.Controls.Add($b)
+        $b
+    }
+    [void](New-Button "Connect over Wi-Fi..." { Ask-WifiAddress; Invoke-CheckNow })
+    [void](New-Button "Pair..." { Ask-Pair })
+    $script:wifiOnButton = New-Button "Turn on wireless debugging" {
+        $t = $script:target
+        if (-not $t -or $t.Serial -match ":") { return }
+        Write-Log "Turning on wireless debugging over USB ..."
+        Invoke-Adb @("-s", $t.Serial, "shell", "settings put global adb_wifi_enabled 1") | Out-Null
+        Start-Sleep -Milliseconds 2500
+        Learn-WifiAddress $t.Serial
+        $a = Get-WifiAddress
+        if ($a) { Write-Log "Wireless debugging is on at $a. You can unplug the cable now."; Start-Connect $a } else { Write-Log "Could not read the Wi-Fi address (is the tablet on Wi-Fi?)" }
+    }
+    $script:startAppButton = New-Button "Start the app on the tablet" {
+        $t = $script:target
+        if (-not $t) { return }
+        Write-Log "Starting Digital Annals on the tablet ..."
+        Invoke-Adb @("-s", $t.Serial, "shell", "monkey -p cz.inknotes -c android.intent.category.LAUNCHER 1") | Out-Null
+        Start-Sleep -Milliseconds 1500
+        Invoke-CheckNow
+    }
+    [void](New-Button "Try again now" { Write-Log "Checking again ..."; $script:lastConnectTry = [DateTime]::MinValue; Invoke-CheckNow })
+    $script:viewerButton = New-Button "Open viewer" { Open-Viewer }
+
+    $layout.Controls.Add($script:titleLabel, 0, 0)
+    $layout.Controls.Add($script:helpBox, 0, 1)
+    $layout.Controls.Add($logLabel, 0, 2)
+    $layout.Controls.Add($script:logBox, 0, 3)
+    $layout.Controls.Add($buttons, 0, 4)
+    $f.Controls.Add($layout)
+    $script:helpForm = $f
+    Update-Help
+    $f.Show()
+    $f.Activate()
+    $script:helpBox.SelectionStart = 0; $script:helpBox.SelectionLength = 0
+}
+
+function Invoke-CheckNow { try { Check } catch { Write-Log "Error: $($_.Exception.Message)" } }
 
 # ------------------------------------------------------------------ tray icon
 $tray = New-Object System.Windows.Forms.NotifyIcon
@@ -196,58 +488,24 @@ $tray.Icon = [System.Drawing.Icon]::FromHandle((New-IconBitmap 32).GetHicon())
 $tray.Text = "Digital Annals Live: starting"
 $tray.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$menu.Items.Add("Open viewer", $null, { Open-Viewer }) | Out-Null
-$menu.Items.Add("Connect over Wi-Fi...", $null, { Ask-WifiAddress }) | Out-Null
+$menu.Items.Add("Open viewer", $null, { if ($script:state -like "connected-*") { Open-Viewer } else { Show-Help } }) | Out-Null
+$menu.Items.Add("Connection and log...", $null, { Show-Help }) | Out-Null
+$menu.Items.Add("Connect over Wi-Fi...", $null, { Ask-WifiAddress; Invoke-CheckNow }) | Out-Null
 $menu.Items.Add("Quit", $null, {
     Invoke-Adb @("forward", "--remove-all") | Out-Null
     $tray.Visible = $false
     [System.Windows.Forms.Application]::Exit()
 }) | Out-Null
 $tray.ContextMenuStrip = $menu
-$tray.add_MouseDoubleClick({ Open-Viewer })
+# Double-click: the viewer when the tablet is there, otherwise what to do about it.
+$tray.add_MouseDoubleClick({ if ($script:state -like "connected-*") { Open-Viewer } else { Show-Help } })
+$tray.add_BalloonTipClicked({ Show-Help })
 
-$script:state = ""
-$script:opened = $false
-$script:learnedFor = ""
-function Set-State([string]$state, [string]$text) {
-    if ($script:state -eq $state) { return }
-    $script:state = $state
-    # Windows refuses tray tooltips of 64 characters or more (an unhandled exception otherwise).
-    $tip = "Digital Annals Live: $text"
-    if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-    $tray.Text = $tip
-    if ($state -eq "waiting") { $tray.ShowBalloonTip(4000, "Digital Annals Live", "Waiting for the tablet: USB, or Wi-Fi with wireless debugging on (right-click > Connect over Wi-Fi).", "Info") }
-}
-
-function Check {
-    # "serial<TAB>state" lines; Wi-Fi devices are "ip:port".
-    $devices = @((Invoke-Adb @("devices")) -split "`r?`n" | Where-Object { $_ -match "^(\S+)\s+(device|unauthorized)$" } |
-        ForEach-Object { [pscustomobject]@{ Serial = ($_ -split "\s+")[0]; State = ($_ -split "\s+")[1] } })
-    $usb = $devices | Where-Object { $_.State -eq "device" -and $_.Serial -notmatch ":" } | Select-Object -First 1
-    $wifi = $devices | Where-Object { $_.State -eq "device" -and $_.Serial -match ":" } | Select-Object -First 1
-    $target = if ($usb) { $usb } else { $wifi }
-    if (-not $target) {
-        if ($devices | Where-Object { $_.State -eq "unauthorized" }) { Set-State "unauthorized" "allow debugging on the tablet"; return }
-        Set-State "waiting" "waiting for the tablet (USB or Wi-Fi)"
-        if (((Get-Date) - $script:lastConnectTry).TotalSeconds -ge 20) { Start-Connect (Get-WifiAddress) }
-        return
-    }
-    if ($usb -and $script:learnedFor -ne $usb.Serial) { $script:learnedFor = $usb.Serial; Learn-WifiAddress $usb.Serial }
-    $serial = $target.Serial
-    $list = Invoke-Adb @("forward", "--list")
-    if (-not ($list -split "`r?`n" | Where-Object { $_.StartsWith("$serial ") -and $_.Contains($Forward) })) {
-        Invoke-Adb @("forward", "--remove", "tcp:$Port") | Out-Null
-        Invoke-Adb @("-s", $serial, "forward", "tcp:$Port", "localabstract:inknotes-live") | Out-Null
-    }
-    $how = if ($usb) { "USB" } else { "Wi-Fi" }
-    Set-State "connected-$how" "on $how - double-click to open the viewer"
-    if (-not $script:opened) { $script:opened = $true; Open-Viewer }
-}
-
+Write-Log "Started (adb: $adb)"
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 3000
-$timer.add_Tick({ $timer.Stop(); try { Check } finally { $timer.Start() } })
-Check
+$timer.add_Tick({ $timer.Stop(); try { Invoke-CheckNow } finally { $timer.Start() } })
+Invoke-CheckNow
 $timer.Start()
 [System.Windows.Forms.Application]::Run()
 $tray.Dispose()

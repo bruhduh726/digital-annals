@@ -148,7 +148,11 @@ Shows the page open on the tablet in a browser window on the PC, live, over the 
   creates "Digital Annals Live" on the Desktop and in the Start menu. It runs as a tray icon, waits for
   the tablet, keeps `adb forward tcp:8765 localabstract:inknotes-live` alive and opens the viewer.
   Right-click the tray icon → *Connect over Wi-Fi…* to type the wireless debugging address; while
-  on USB it learns that address by itself. It looks for adb in `local.properties`' SDK,
+  on USB it learns that address by itself. When the tablet isn't reachable, double-clicking the
+  tray icon (or *Connection and log…*) opens a window that says what is wrong (no tablet, PC not
+  allowed, app not running, Wi-Fi address not answering), what to do about it, a log of
+  connection attempts, and buttons to connect, pair, start the app or turn on wireless debugging
+  over USB. A stuck adb server is restarted automatically. It looks for adb in `local.properties`' SDK,
   `%ANDROID_HOME%`, `%LOCALAPPDATA%\Android\Sdk`, `%USERPROFILE%\tools\platform-tools`, then
   `PATH`, and offers to download Google's platform-tools if none is found.
 - **Without the shortcut:** `tools\live-viewer.bat`; Linux/macOS: `tools/live-viewer.sh`.
