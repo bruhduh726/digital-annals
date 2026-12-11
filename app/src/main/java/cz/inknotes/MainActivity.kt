@@ -12,6 +12,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import cz.inknotes.live.LiveNetwork
 import cz.inknotes.live.LiveServer
 import cz.inknotes.ui.AppRoot
 
@@ -24,8 +25,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // PdfBox needs its resources (glyph lists, fonts) before parsing PDFs.
         PDFBoxResourceLoader.init(applicationContext)
-        // PC live viewer over USB (adb forward); not reachable from the network.
+        // PC live viewer over USB (adb forward), and over Wi-Fi only if switched on (LiveNetwork).
         LiveServer.start(applicationContext)
+        LiveNetwork.init(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -40,6 +42,17 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** Vault-relative path of a note or PDF to open at start (`am start -e cz.inknotes.OPEN <path>`). */
         const val EXTRA_OPEN = "cz.inknotes.OPEN"
+    }
+
+    // The Wi-Fi viewer is reachable only while the app is in front.
+    override fun onStart() {
+        super.onStart()
+        LiveNetwork.setForeground(true)
+    }
+
+    override fun onStop() {
+        LiveNetwork.setForeground(false)
+        super.onStop()
     }
 
     /** Diagnostics: some pen buttons arrive as key events instead of MotionEvent button states. */

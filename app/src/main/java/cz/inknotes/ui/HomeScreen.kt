@@ -176,6 +176,9 @@ private fun SettingsDialog(
                     Spacer(Modifier.width(8.dp))
                     TextButton(onClick = onOpenSync) { Text("Nextcloud sync…") }
                 }
+                var showPc by remember { mutableStateOf(false) }
+                TextButton(onClick = { showPc = true }) { Text("Show on PC over Wi-Fi…") }
+                if (showPc) ShowOnPcDialog(onDismiss = { showPc = false })
                 OutlinedTextField(
                     value = inkFolder, onValueChange = { inkFolder = it }, singleLine = true,
                     label = { Text("Sketch folder (in Nextcloud)") }, isError = folderProblem != null,

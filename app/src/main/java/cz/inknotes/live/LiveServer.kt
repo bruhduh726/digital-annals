@@ -31,6 +31,8 @@ import kotlin.math.roundToInt
  * PC live viewer: a tiny HTTP server on an Android *local* socket, so it is not on the network.
  * The PC reaches it over USB with `adb forward tcp:8765 localabstract:inknotes-live`
  * (tools/live-viewer.bat). Only adb (shell uid) and this app may connect.
+ * Optionally the same server is also reachable on the Wi-Fi network ([LiveNetwork]), where every
+ * request except the page itself and `POST /api/pair?code=` needs a paired browser's token.
  *
  * Routes: `/` viewer page, `/api/doc`, `/api/changes?doc=&since=` (long poll),
  * `/api/viewport`, `/api/page?doc=&i=&w=` (PDF page as PNG, without annotations),
@@ -47,6 +49,8 @@ object LiveServer {
     private const val POLL_MS = 20_000L
     /** Generous cap on an uploaded image's size; [ImageInsert] downscales it anyway. */
     private const val MAX_IMAGE_BYTES = 25_000_000
+    private const val TOKEN_COOKIE = "da_token"
+    private const val WRONG_CODE_DELAY_MS = 1_000L
 
     val share = LiveShare<Stroke>(::shapeOf, firstDocId = ((System.currentTimeMillis() / 1000) % 1_000_000).toInt() * 100)
 
@@ -162,35 +166,73 @@ object LiveServer {
                     Log.w(TAG, "live viewer: refused connection from uid $uid")
                     return
                 }
-                val input = s.inputStream
-                val out = s.outputStream
-                val head = readHead(input) ?: return
-                val parts = head.first().split(' ')
-                if (parts.size < 2) return
-                val headers = head.drop(1).filter { ':' in it }
-                    .associate { it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim() }
-                // Only pages served from localhost (not other web sites via DNS rebinding).
-                val host = headers["host"]?.substringBeforeLast(':')
-                if (host != "localhost" && host != "127.0.0.1") return respond(out, 403, "text/plain", "Forbidden".toByteArray())
-                val target = parts[1]
-                val path = target.substringBefore('?')
-                val query = parseQuery(target.substringAfter('?', ""))
-                when {
-                    parts[0] == "GET" -> route(path, query, out)
-                    // The custom header forces a CORS preflight, which other sites' pages cannot pass.
-                    parts[0] == "POST" && path == "/api/show" && headers["x-inknotes"] == "1" -> show(query, out)
-                    parts[0] == "POST" && path == "/api/image" && headers["x-inknotes"] == "1" -> {
-                        val length = headers["content-length"]?.toIntOrNull()
-                        if (length == null || length !in 1..MAX_IMAGE_BYTES) {
-                            return respond(out, 400, "text/plain", "bad length".toByteArray())
-                        }
-                        addImage(query, readExactly(input, length), out)
-                    }
-                    else -> respond(out, 405, "text/plain", "Method not allowed".toByteArray())
-                }
+                serve(s.inputStream, s.outputStream, null)
             }.onFailure { Log.w(TAG, "live viewer request failed", it) }
         }
     }
+
+    /** A request from the Wi-Fi network; [host] is the "ip:port" the server listens on. */
+    internal fun handleNetwork(input: InputStream, out: OutputStream, host: String, pairing: LivePairing) {
+        runCatching { serve(input, out, NetworkPeer(host, pairing)) }
+            .onFailure { Log.w(TAG, "live viewer network request failed: $it") }
+    }
+
+    private class NetworkPeer(val host: String, val pairing: LivePairing)
+
+    /** One request; [network] is null for the adb socket (already trusted by its uid). */
+    private fun serve(input: InputStream, out: OutputStream, network: NetworkPeer?) {
+        val head = readHead(input) ?: return
+        val parts = head.first().split(' ')
+        if (parts.size < 2) return
+        val headers = head.drop(1).filter { ':' in it }
+            .associate { it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim() }
+        // Only pages served from this server's own address (not other web sites via DNS rebinding).
+        if (network == null) {
+            val host = headers["host"]?.substringBeforeLast(':')
+            if (host != "localhost" && host != "127.0.0.1") return respond(out, 403, "text/plain", "Forbidden".toByteArray())
+        } else if (headers["host"] != network.host) {
+            return respond(out, 403, "text/plain", "Forbidden".toByteArray())
+        }
+        val target = parts[1]
+        val path = target.substringBefore('?')
+        val query = parseQuery(target.substringAfter('?', ""))
+        if (network != null && !(parts[0] == "GET" && (path == "/" || path == "/index.html"))) {
+            if (parts[0] == "POST" && path == "/api/pair" && headers["x-inknotes"] == "1") return pair(query, network.pairing, out)
+            val token = cookie(headers["cookie"], TOKEN_COOKIE)
+            if (!network.pairing.isPaired(token)) return respond(out, 401, "application/json; charset=utf-8", "{\"pair\":true}".toByteArray())
+        }
+        when {
+            parts[0] == "GET" -> route(path, query, out)
+            // The custom header forces a CORS preflight, which other sites' pages cannot pass.
+            parts[0] == "POST" && path == "/api/show" && headers["x-inknotes"] == "1" -> show(query, out)
+            parts[0] == "POST" && path == "/api/image" && headers["x-inknotes"] == "1" -> {
+                val length = headers["content-length"]?.toIntOrNull()
+                if (length == null || length !in 1..MAX_IMAGE_BYTES) {
+                    return respond(out, 400, "text/plain", "bad length".toByteArray())
+                }
+                addImage(query, readExactly(input, length), out)
+            }
+            else -> respond(out, 405, "text/plain", "Method not allowed".toByteArray())
+        }
+    }
+
+    /** Pairs a browser that sent the code shown on the tablet: the token goes into a cookie. */
+    private fun pair(q: Map<String, String>, pairing: LivePairing, out: OutputStream) {
+        val token = pairing.pair(q["code"].orEmpty())
+        LiveNetwork.pairingChanged()
+        if (token == null) {
+            Thread.sleep(WRONG_CODE_DELAY_MS) // slows down guessing (pairing locks after a few anyway)
+            val locked = pairing.code == null
+            return respond(out, 403, "application/json; charset=utf-8", "{\"ok\":false,\"locked\":$locked}".toByteArray())
+        }
+        respond(
+            out, 200, "application/json; charset=utf-8", "{\"ok\":true}".toByteArray(),
+            extraHeaders = listOf("Set-Cookie: $TOKEN_COOKIE=$token; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict"),
+        )
+    }
+
+    private fun cookie(header: String?, name: String): String? =
+        header?.split(';')?.map { it.trim() }?.firstOrNull { it.startsWith("$name=") }?.substringAfter('=')
 
     private fun route(path: String, q: Map<String, String>, out: OutputStream) {
         when (path) {
@@ -364,10 +406,11 @@ object LiveServer {
 
     private fun respondJson(out: OutputStream, body: String) = respond(out, 200, "application/json; charset=utf-8", body.toByteArray())
 
-    private fun respond(out: OutputStream, status: Int, type: String, body: ByteArray, cacheable: Boolean = false) {
-        val reason = when (status) { 200 -> "OK"; 400 -> "Bad Request"; 403 -> "Forbidden"; 404 -> "Not Found"; 405 -> "Method Not Allowed"; 410 -> "Gone"; else -> "Error" }
+    private fun respond(out: OutputStream, status: Int, type: String, body: ByteArray, cacheable: Boolean = false, extraHeaders: List<String> = emptyList()) {
+        val reason = when (status) { 200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"; 403 -> "Forbidden"; 404 -> "Not Found"; 405 -> "Method Not Allowed"; 410 -> "Gone"; else -> "Error" }
         val head = buildString {
             append("HTTP/1.1 $status $reason\r\n")
+            for (h in extraHeaders) append(h).append("\r\n")
             append("Content-Type: $type\r\n")
             append("Content-Length: ${body.size}\r\n")
             append(if (cacheable) "Cache-Control: max-age=3600\r\n" else "Cache-Control: no-store\r\n")

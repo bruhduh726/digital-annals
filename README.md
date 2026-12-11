@@ -69,7 +69,13 @@ for AI agents).
   the clipboard button pastes it into any notebook.
 - **Notebooks**: New note → Handwritten creates a PDF (dots, lines, grid or blank). Ink is stored as
   standard PDF annotations, so it shows in any PDF reader; pages are added and deleted from the page bar.
-- **PC live viewer** (needs adb, i.e. Developer options: an advanced feature): double-click
+- **Show on PC over Wi-Fi**: the cast button in the drawing toolbar (or Settings → *Show on PC over
+  Wi-Fi…*). Switch it on and open the address it shows in any browser on a computer on the same
+  Wi-Fi; the first time, the browser asks for the 6-digit code shown on the tablet and remembers
+  the computer afterwards. Shows the open notebook or sketch live, lets you move the tablet's view
+  and drop images onto the page. Only while the app is in front; unencrypted, so for your own
+  Wi-Fi or a phone hotspot (university networks usually block devices from reaching each other).
+- **PC live viewer over USB** (needs adb, i.e. Developer options: an advanced feature): double-click
   **Digital Annals Live** on the desktop (created by
   `tools\InkNotesLive.ps1 -InstallShortcut`; the setup script offers it). It sits in the tray, waits
   for the tablet on USB or Wi-Fi (wireless debugging), keeps the connection alive and opens the viewer window, which shows the

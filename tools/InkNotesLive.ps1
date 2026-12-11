@@ -93,10 +93,20 @@ function Find-Adb {
     # of AppData\Local, so an SDK installed from there is invisible to this launcher.
     $candidates += "$env:USERPROFILE\tools\platform-tools\adb.exe"
     $candidates += (Join-Path $DataDir "platform-tools\adb.exe")
-    foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
     $onPath = Get-Command adb.exe -ErrorAction SilentlyContinue
-    if ($onPath) { return $onPath.Source }
-    return $null
+    if ($onPath) { $candidates += $onPath.Source }
+    # The newest one: adb programs of different versions on one PC stop each other's background
+    # server ("server version doesn't match this client"), which drops the tablet's connection.
+    $best = $null; $bestVersion = [version]"0.0"
+    foreach ($c in ($candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
+        $v = [version]"0.0.1"
+        try {
+            $out = (& $c version 2>$null | Out-String)
+            if ($out -match "Version (\d+\.\d+\.\d+)") { $v = [version]$Matches[1] }
+        } catch { }
+        if ($v -gt $bestVersion) { $best = $c; $bestVersion = $v }
+    }
+    return $best
 }
 
 function Install-PlatformTools {
@@ -284,8 +294,8 @@ function Test-App {
 function Restart-Adb {
     $script:lastAdbRestart = Get-Date
     Write-Log "adb is not responding properly: restarting it"
+    # Only the server on the default port; other programs' adb servers are left alone.
     Invoke-Adb @("kill-server") | Out-Null
-    Get-Process adb -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Invoke-Adb @("start-server") | Out-Null
 }
 

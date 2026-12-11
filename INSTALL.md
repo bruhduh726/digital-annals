@@ -86,6 +86,11 @@ on Windows. If a USB cable is available, `adb shell settings put global adb_wifi
 switches it back on, and the port is the only listening TCP port between 30000 and 50000 in
 `adb shell netstat -ltn`. If adb commands fail with `protocol fault (couldn't read status):
 connection reset`, the adb server is stuck: end all `adb.exe` processes and run `adb start-server`.
+If it keeps happening, or adb says `server version (40) doesn't match this client (41); killing...`,
+another program brings its own adb and restarts it: e.g. the **SuperDisplay** service (tablet as a
+second monitor), Android Studio, or phone-mirroring tools. Find it with
+`Get-CimInstance Win32_Process -Filter "name='adb.exe'"` (look at the parent process) and stop it
+while working with the tablet (SuperDisplay: Services → SuperDisplay → Stop; it needs admin).
 
 ### Signing keys (important for updates)
 
@@ -141,8 +146,16 @@ the Android Keystore, never in the vault).
 
 ## 6. PC live viewer (optional)
 
-Shows the page open on the tablet in a browser window on the PC, live, over the adb connection
-(USB or wireless debugging); nothing is exposed to the network.
+Shows the page open on the tablet in a browser window on the PC, live. Two ways:
+
+- **Over Wi-Fi, no PC setup:** in the app, the cast button in the drawing toolbar (or Settings →
+  *Show on PC over Wi-Fi…*) → switch on. Open the shown address (`http://<tablet-ip>:8765/`) in a
+  browser on a computer on the same network and type the 6-digit code once. Pairing tokens are
+  stored per browser (cookie) and on the tablet (hashed); five wrong codes lock pairing until
+  "New code" is tapped. The server listens only on the Wi-Fi address and only while the app is in
+  the foreground. Plain HTTP: trusted networks only. Networks with client isolation (eduroam)
+  block it.
+- **Over adb (USB or wireless debugging),** nothing exposed to the network:
 
 - **Windows:** `powershell -ExecutionPolicy Bypass -File tools\InkNotesLive.ps1 -InstallShortcut`
   creates "Digital Annals Live" on the Desktop and in the Start menu. It runs as a tray icon, waits for

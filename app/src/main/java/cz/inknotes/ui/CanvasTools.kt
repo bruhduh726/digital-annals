@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.HighlightAlt
 import androidx.compose.material.icons.filled.HorizontalRule
@@ -55,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,6 +74,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import cz.inknotes.canvas.BackgroundStyle
 import cz.inknotes.canvas.InkCanvasView
+import cz.inknotes.live.LiveNetwork
 import cz.inknotes.canvas.InkCanvasView.Tool
 import cz.inknotes.canvas.PageBackground
 import cz.inknotes.canvas.Shapes
@@ -224,6 +227,10 @@ fun CanvasToolbar(
                     onClick = { state.locked = !state.locked; state.prefs.locked = state.locked },
                 )
                 ToolButton(Icons.Default.GridOn, "Page and pen settings", onClick = { state.showSettings = true })
+                val pc by LiveNetwork.state.collectAsState()
+                var showPc by remember { mutableStateOf(false) }
+                ToolButton(Icons.Default.Cast, "Show on PC over Wi-Fi", selected = pc.enabled, onClick = { showPc = true })
+                if (showPc) ShowOnPcDialog(onDismiss = { showPc = false })
             }
             trailing()
         }

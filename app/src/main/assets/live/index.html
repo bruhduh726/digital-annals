@@ -33,6 +33,11 @@
   #offline > div { max-width: 560px; background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 18px 22px; font-size: 14px; line-height: 1.5; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
   #offline b { font-size: 16px; }
   #offline ul { padding-left: 20px; margin: 10px 0; }
+  #pair { position: fixed; inset: 44px 0 0 0; display: none; align-items: center; justify-content: center; background: rgba(240,241,244,.95); z-index: 6; }
+  #pair > form { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 20px 24px; font-size: 14px; line-height: 1.5; max-width: 460px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+  #pair input { font: 600 24px ui-monospace, Consolas, monospace; letter-spacing: 4px; width: 9em; padding: 4px 8px; margin: 10px 8px 6px 0; }
+  #pair button { font-size: 15px; padding: 6px 14px; }
+  #pairMsg { color: #c62828; min-height: 1.5em; }
   @media (max-width: 900px) { #help { display: none; } }
 </style>
 </head>
@@ -51,7 +56,22 @@
 </header>
 <canvas id="c"></canvas>
 <div id="empty">Nothing is open on the tablet.<br>Open a notebook or a sketch in Digital Annals.</div>
-<div id="offline"><div>
+<div id="pair"><form id="pairForm">
+  <b style="font-size:16px">Connect this computer to the tablet</b><br>
+  Type the code shown on the tablet (Digital Annals → <i>Show on PC over Wi-Fi</i>):<br>
+  <input id="pairCode" inputmode="numeric" autocomplete="off" maxlength="7" placeholder="000 000"><button type="submit">Connect</button>
+  <div id="pairMsg"></div>
+  This computer is remembered; next time it connects without a code.
+</form></div>
+<div id="offline"><div id="offlineWifi" style="display:none">
+  <b>The tablet is not answering</b>
+  <ul>
+    <li>Is <b>Digital Annals</b> open on the tablet? Sharing pauses while the app is in the background.</li>
+    <li>Is <i>Show on PC over Wi-Fi</i> still switched on there, and is the tablet on the same Wi-Fi as this computer?</li>
+    <li>The tablet's address can change when it reconnects to Wi-Fi: the dialog on the tablet shows the current one.</li>
+  </ul>
+  This page reconnects by itself.
+</div><div id="offlineUsb">
   <b>The tablet is not answering</b>
   <ul>
     <li>Is <b>Digital Annals</b> open on the tablet?</li>
@@ -250,16 +270,52 @@ function addStroke(s) {
   if (maxY > contentBottom) contentBottom = maxY;
 }
 
+// Opened over Wi-Fi (the tablet's address) rather than through adb (localhost)?
+const overWifi = !["localhost", "127.0.0.1"].includes(location.hostname);
+el("offlineWifi").style.display = overWifi ? "block" : "none";
+el("offlineUsb").style.display = overWifi ? "none" : "block";
+
 function setStatus(text, cls) {
   const s = el("status"); s.textContent = text; s.className = cls || "";
   el("offline").style.display = cls === "off" ? "flex" : "none";
 }
 
+// Over Wi-Fi the tablet answers 401 until this browser has paired with the code shown there.
+let pairWaiters = [];
+function needPairing() {
+  el("pair").style.display = "flex";
+  el("offline").style.display = "none";
+  setStatus("Enter the code from the tablet", "");
+  setTimeout(() => el("pairCode").focus(), 0);
+  return new Promise(r => pairWaiters.push(r));
+}
+el("pairForm").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const code = el("pairCode").value.replace(/\D/g, "");
+  if (code.length !== 6) { el("pairMsg").textContent = "The code has 6 digits."; return; }
+  el("pairMsg").textContent = "";
+  try {
+    const r = await fetch(`/api/pair?code=${code}`, { method: "POST", headers: { "X-InkNotes": "1" } });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok) {
+      el("pair").style.display = "none"; el("pairCode").value = "";
+      const w = pairWaiters; pairWaiters = []; w.forEach(f => f());
+    } else if (j.locked) {
+      el("pairMsg").textContent = "Too many wrong codes. Tap “New code” on the tablet, then type the new one.";
+    } else {
+      el("pairMsg").textContent = "Wrong code. Check the code shown on the tablet.";
+    }
+  } catch (e) { el("pairMsg").textContent = "The tablet is not answering."; }
+});
+
 async function getJson(url) {
-  const r = await fetch(url, { cache: "no-store" });
-  if (r.status === 410) return { gone: true };
-  if (!r.ok) throw new Error(r.status);
-  return r.json();
+  for (;;) {
+    const r = await fetch(url, { cache: "no-store" });
+    if (r.status === 401) { await needPairing(); continue; }
+    if (r.status === 410) return { gone: true };
+    if (!r.ok) throw new Error(r.status);
+    return r.json();
+  }
 }
 
 async function loadDoc(wait) {
