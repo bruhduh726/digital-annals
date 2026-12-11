@@ -125,11 +125,16 @@ function Open-Viewer {
     Start-Process $Url
 }
 
+# Started again (e.g. the shortcut) while already in the tray: the running copy shows the viewer,
+# or what to do when the tablet isn't there.
+$ShowEventName = "Local\InkNotesLiveShow"
 if (-not $created) {
-    # Already running in the tray: just show the viewer.
-    Open-Viewer
+    $ev = $null
+    if ([System.Threading.EventWaitHandle]::TryOpenExisting($ShowEventName, [ref]$ev)) { [void]$ev.Set(); $ev.Dispose() }
+    else { Open-Viewer } # an older copy is running
     exit 0
 }
+$showEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, $ShowEventName)
 
 # The shortcuts point at this icon; recreate it if it's gone.
 if (-not (Test-Path $IconPath)) { try { Save-Icon } catch { } }
@@ -251,6 +256,9 @@ function Set-State([string]$state, [string]$tip, [string]$title, [string]$help) 
     $script:stateTitle = $title
     $script:stateHelp = $help
     if ($script:state -ne $state) {
+        if ($script:state -like "connected-*" -and $state -notlike "connected-*") {
+            $tray.ShowBalloonTip(6000, "Digital Annals Live", "$title. Click here to see what to do.", "Warning")
+        }
         $script:state = $state
         # Windows refuses tray tooltips of 64 characters or more (an unhandled exception otherwise).
         $t = "Digital Annals Live: $tip"
@@ -488,7 +496,7 @@ $tray.Icon = [System.Drawing.Icon]::FromHandle((New-IconBitmap 32).GetHicon())
 $tray.Text = "Digital Annals Live: starting"
 $tray.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$menu.Items.Add("Open viewer", $null, { if ($script:state -like "connected-*") { Open-Viewer } else { Show-Help } }) | Out-Null
+$menu.Items.Add("Open viewer", $null, { Show-Main }) | Out-Null
 $menu.Items.Add("Connection and log...", $null, { Show-Help }) | Out-Null
 $menu.Items.Add("Connect over Wi-Fi...", $null, { Ask-WifiAddress; Invoke-CheckNow }) | Out-Null
 $menu.Items.Add("Quit", $null, {
@@ -498,13 +506,19 @@ $menu.Items.Add("Quit", $null, {
 }) | Out-Null
 $tray.ContextMenuStrip = $menu
 # Double-click: the viewer when the tablet is there, otherwise what to do about it.
-$tray.add_MouseDoubleClick({ if ($script:state -like "connected-*") { Open-Viewer } else { Show-Help } })
+function Show-Main { if ($script:state -like "connected-*") { Open-Viewer } else { Show-Help } }
+$tray.add_MouseDoubleClick({ Show-Main })
 $tray.add_BalloonTipClicked({ Show-Help })
 
 Write-Log "Started (adb: $adb)"
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 3000
 $timer.add_Tick({ $timer.Stop(); try { Invoke-CheckNow } finally { $timer.Start() } })
+# The shortcut was used again (see $showEvent).
+$showTimer = New-Object System.Windows.Forms.Timer
+$showTimer.Interval = 400
+$showTimer.add_Tick({ if ($showEvent.WaitOne(0)) { $timer.Stop(); try { Invoke-CheckNow; Show-Main } finally { $timer.Start() } } })
+$showTimer.Start()
 Invoke-CheckNow
 $timer.Start()
 [System.Windows.Forms.Application]::Run()
